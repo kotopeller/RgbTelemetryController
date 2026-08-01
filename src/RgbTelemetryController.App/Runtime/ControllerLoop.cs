@@ -86,16 +86,21 @@ public sealed class ControllerLoop
         }
     }
 
-    public void SetMode(OperatingMode mode)
+    public async ValueTask SetModeAsync(OperatingMode mode, CancellationToken cancellationToken)
     {
         if (!Enum.IsDefined(mode))
         {
             throw new ArgumentOutOfRangeException(nameof(mode));
         }
 
-        lock (_stateGate)
+        await _iterationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            _state = _state with { Mode = mode };
+            UpdateState(state => state with { Mode = mode });
+        }
+        finally
+        {
+            _iterationGate.Release();
         }
     }
 
@@ -216,7 +221,9 @@ public sealed class ControllerLoop
         if (!string.Equals(_activeConflict, conflict, StringComparison.OrdinalIgnoreCase))
         {
             _activeConflict = conflict;
-            _notifier.Notify(ConflictNotificationKey(conflict), $"RGB output paused while {conflict} is running.");
+            NotifyBestEffort(
+                ConflictNotificationKey(conflict),
+                $"RGB output paused while {conflict} is running.");
         }
 
         UpdateState(state => state with { IsSuspended = true, Conflict = conflict });
@@ -225,19 +232,7 @@ public sealed class ControllerLoop
             return;
         }
 
-        try
-        {
-            await _lightingBackend.ReleaseAsync(cancellationToken).ConfigureAwait(false);
-            SetLightingAcquired(false);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception exception)
-        {
-            LogError("lighting-release", exception);
-        }
+        await ReleaseLightingAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private async ValueTask<bool> EnsureLightingAcquiredAsync(CancellationToken cancellationToken)
@@ -284,7 +279,7 @@ public sealed class ControllerLoop
         {
             if (_missingMetrics.Add(key))
             {
-                _notifier.Notify($"sensor-missing:{key}", $"{displayName} sensor is missing.");
+                NotifyBestEffort($"sensor-missing:{key}", $"{displayName} sensor is missing.");
             }
 
             return;
@@ -314,19 +309,31 @@ public sealed class ControllerLoop
                 return;
             }
 
-            try
-            {
-                await _lightingBackend.ReleaseAsync(CancellationToken.None).ConfigureAwait(false);
-                SetLightingAcquired(false);
-            }
-            catch (Exception exception)
-            {
-                LogError("lighting-release", exception);
-            }
+            await ReleaseLightingAsync(CancellationToken.None).ConfigureAwait(false);
         }
         finally
         {
             _iterationGate.Release();
+        }
+    }
+
+    private async ValueTask ReleaseLightingAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _lightingBackend.ReleaseAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            LogError("lighting-release", exception);
+        }
+        finally
+        {
+            SetLightingAcquired(false);
         }
     }
 
@@ -366,6 +373,26 @@ public sealed class ControllerLoop
     private static string ConflictNotificationKey(string processName) =>
         $"conflict:{Path.GetFileNameWithoutExtension(processName).ToLowerInvariant()}";
 
-    private void LogError(string eventName, Exception exception) =>
-        _logger.LogError(eventName, exception.GetType().Name);
+    private void NotifyBestEffort(string key, string message)
+    {
+        try
+        {
+            _notifier.Notify(key, message);
+        }
+        catch (Exception exception)
+        {
+            LogError("notification", exception);
+        }
+    }
+
+    private void LogError(string eventName, Exception exception)
+    {
+        try
+        {
+            _logger.LogError(eventName, exception.GetType().Name);
+        }
+        catch
+        {
+        }
+    }
 }

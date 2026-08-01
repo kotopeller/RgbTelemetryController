@@ -31,6 +31,25 @@ public sealed class ControllerLoopTests
     }
 
     [Fact]
+    public async Task Release_failure_during_conflict_requires_reacquisition_before_output_resumes()
+    {
+        var fixture = ControllerFixture.Create();
+        await fixture.Controller.RunIterationAsync(fixture.Now, CancellationToken.None);
+        fixture.Lighting.ReleaseErrorsRemaining = 1;
+        fixture.Processes.Set("iCUE");
+
+        await fixture.Controller.RunIterationAsync(fixture.Now.AddSeconds(1), CancellationToken.None);
+        fixture.Processes.Set();
+        await fixture.Controller.RunIterationAsync(fixture.Now.AddSeconds(2), CancellationToken.None);
+
+        Assert.Equal(2, fixture.Lighting.AcquireCount);
+        Assert.Equal(1, fixture.Lighting.ReleaseCount);
+        Assert.Equal(2, fixture.Lighting.Applied.Count);
+        Assert.True(fixture.Lighting.IsAcquired);
+        Assert.True(fixture.Controller.GetStateSnapshot().IsLightingAcquired);
+    }
+
+    [Fact]
     public async Task Normal_iteration_applies_dynamic_frame_after_acquisition()
     {
         var fixture = ControllerFixture.Create(new RawTelemetry(70, 60, 10, 90));
@@ -132,14 +151,42 @@ public sealed class ControllerLoopTests
     {
         var fixture = ControllerFixture.Create(new RawTelemetry(70, 60, 10, 90));
 
-        fixture.Controller.SetMode(OperatingMode.InteriorOnly);
+        await fixture.Controller.SetModeAsync(OperatingMode.InteriorOnly, CancellationToken.None);
         await fixture.Controller.RunIterationAsync(fixture.Now, CancellationToken.None);
 
         Assert.Equal(OperatingMode.InteriorOnly, fixture.Controller.GetStateSnapshot().Mode);
         Assert.Equal(
             new LightingFrame(RgbColor.Black, RgbColor.Green, RgbColor.Yellow, RgbColor.Red, RgbColor.Yellow),
             fixture.Lighting.Applied[^1].Frame);
-        Assert.Throws<ArgumentOutOfRangeException>(() => fixture.Controller.SetMode((OperatingMode)99));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(
+            () => fixture.Controller.SetModeAsync((OperatingMode)99, CancellationToken.None).AsTask());
+    }
+
+    [Fact]
+    public async Task Mode_update_waits_for_inflight_apply_and_prevents_later_stale_output()
+    {
+        var fixture = ControllerFixture.Create(new RawTelemetry(70, 60, 10, 90));
+        fixture.Lighting.BlockNextApply();
+        var iteration = fixture.Controller.RunIterationAsync(fixture.Now, CancellationToken.None).AsTask();
+        await fixture.Lighting.ApplyStarted;
+
+        var modeUpdate = fixture.Controller
+            .SetModeAsync(OperatingMode.InteriorOnly, CancellationToken.None)
+            .AsTask();
+
+        Assert.False(modeUpdate.IsCompleted);
+        fixture.Lighting.ReleaseApply();
+        await iteration;
+        await modeUpdate;
+
+        Assert.Single(fixture.Lighting.Applied);
+        Assert.Equal(RgbColor.Yellow, fixture.Lighting.Applied[0].Frame.Front);
+        Assert.Equal(OperatingMode.InteriorOnly, fixture.Controller.GetStateSnapshot().Mode);
+
+        await fixture.Controller.RunIterationAsync(fixture.Now.AddSeconds(1), CancellationToken.None);
+
+        Assert.Equal(2, fixture.Lighting.Applied.Count);
+        Assert.Equal(RgbColor.Black, fixture.Lighting.Applied[1].Frame.Front);
     }
 
     [Fact]
@@ -176,6 +223,69 @@ public sealed class ControllerLoopTests
     }
 
     [Fact]
+    public async Task Throwing_conflict_notifier_does_not_block_release_or_repeat_the_attempt()
+    {
+        var fixture = ControllerFixture.Create();
+        await fixture.Controller.RunIterationAsync(fixture.Now, CancellationToken.None);
+        fixture.Notifications.Throw = true;
+        fixture.Processes.Set("iCUE");
+
+        await fixture.Controller.RunIterationAsync(fixture.Now.AddSeconds(1), CancellationToken.None);
+        await fixture.Controller.RunIterationAsync(fixture.Now.AddSeconds(2), CancellationToken.None);
+
+        Assert.Equal(1, fixture.Notifications.AttemptCount);
+        Assert.Equal(1, fixture.Lighting.ReleaseCount);
+        Assert.True(fixture.Controller.GetStateSnapshot().IsSuspended);
+        Assert.Contains(fixture.Logger.Entries, entry => entry.EventName == "notification");
+    }
+
+    [Fact]
+    public async Task Throwing_missing_sensor_notifier_does_not_block_other_metrics_or_purple_output()
+    {
+        var fixture = ControllerFixture.Create(new RawTelemetry(70, 60, 10, 90));
+        await fixture.Controller.RunIterationAsync(fixture.Now, CancellationToken.None);
+        fixture.Notifications.Throw = true;
+        fixture.Telemetry.Current = new RawTelemetry(null, null, null, null);
+
+        await fixture.Controller.RunIterationAsync(fixture.Now.AddSeconds(11), CancellationToken.None);
+        await fixture.Controller.RunIterationAsync(fixture.Now.AddSeconds(12), CancellationToken.None);
+
+        Assert.Equal(4, fixture.Notifications.AttemptCount);
+        Assert.All(fixture.Lighting.Applied[^1].Frame.AllColors, color => Assert.Equal(RgbColor.DimPurple, color));
+    }
+
+    [Fact]
+    public async Task Throwing_logger_does_not_terminate_timed_loop_or_stop_future_iterations()
+    {
+        var timeProvider = new ManualTimeProvider(ControllerFixture.FixedNow);
+        var fixture = ControllerFixture.Create(
+            new RawTelemetry(85, 85, 90, 90),
+            timeProvider: timeProvider);
+        fixture.Logger.Throw = true;
+        fixture.Telemetry.NextError = new InvalidOperationException("sensor failed");
+        using var cancellation = new CancellationTokenSource();
+        var secondApply = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Lighting.AfterApply = () =>
+        {
+            if (fixture.Lighting.Applied.Count == 2)
+            {
+                secondApply.TrySetResult();
+                cancellation.Cancel();
+            }
+        };
+
+        var run = fixture.Controller.RunAsync(cancellation.Token);
+        timeProvider.Advance(TimeSpan.FromSeconds(1));
+        await secondApply.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await run;
+
+        Assert.Equal(2, fixture.Telemetry.ReadCount);
+        Assert.Equal(2, fixture.Lighting.Applied.Count);
+        Assert.Equal(1, fixture.Logger.AttemptCount);
+        Assert.Equal(1, fixture.Lighting.ReleaseCount);
+    }
+
+    [Fact]
     public async Task Timed_loop_runs_immediately_and_cancellation_releases_without_logging_an_error()
     {
         var fixture = ControllerFixture.Create();
@@ -189,9 +299,26 @@ public sealed class ControllerLoopTests
         Assert.Empty(fixture.Logger.Entries);
     }
 
+    [Fact]
+    public async Task Shutdown_release_failure_leaves_runtime_reacquire_ready()
+    {
+        var fixture = ControllerFixture.Create();
+        using var cancellation = new CancellationTokenSource();
+        fixture.Lighting.ReleaseErrorsRemaining = 1;
+        fixture.Lighting.AfterApply = cancellation.Cancel;
+
+        await fixture.Controller.RunAsync(cancellation.Token);
+        fixture.Lighting.AfterApply = null;
+        await fixture.Controller.RunIterationAsync(fixture.Now.AddSeconds(1), CancellationToken.None);
+
+        Assert.Equal(2, fixture.Lighting.AcquireCount);
+        Assert.Equal(2, fixture.Lighting.Applied.Count);
+        Assert.True(fixture.Controller.GetStateSnapshot().IsLightingAcquired);
+    }
+
     private sealed class ControllerFixture
     {
-        private static readonly DateTimeOffset FixedNow = new(2026, 8, 1, 12, 0, 0, TimeSpan.Zero);
+        public static readonly DateTimeOffset FixedNow = new(2026, 8, 1, 12, 0, 0, TimeSpan.Zero);
 
         public static ControllerConfig DefaultConfig { get; } = ControllerConfig.CreateDefault() with
         {
@@ -231,7 +358,8 @@ public sealed class ControllerLoopTests
 
         public static ControllerFixture Create(
             RawTelemetry? telemetry = null,
-            ControllerConfig? config = null)
+            ControllerConfig? config = null,
+            TimeProvider? timeProvider = null)
         {
             config ??= DefaultConfig;
             var processes = new FakeProcessSnapshotSource();
@@ -247,7 +375,7 @@ public sealed class ControllerLoopTests
                 TelemetryColorPolicy.CreateDefault(),
                 notifications,
                 logger,
-                new FixedTimeProvider(FixedNow));
+                timeProvider ?? new FixedTimeProvider(FixedNow));
             return new ControllerFixture(controller, processes, telemetrySource, lighting, notifications, logger, config);
         }
     }
@@ -255,6 +383,53 @@ public sealed class ControllerLoopTests
     private sealed class FixedTimeProvider(DateTimeOffset now) : TimeProvider
     {
         public override DateTimeOffset GetUtcNow() => now;
+    }
+
+    private sealed class ManualTimeProvider(DateTimeOffset now) : TimeProvider
+    {
+        private DateTimeOffset _now = now;
+        private ManualTimer? _timer;
+
+        public override DateTimeOffset GetUtcNow() => _now;
+
+        public override ITimer CreateTimer(
+            TimerCallback callback,
+            object? state,
+            TimeSpan dueTime,
+            TimeSpan period)
+        {
+            _timer = new ManualTimer(callback, state);
+            return _timer;
+        }
+
+        public void Advance(TimeSpan elapsed)
+        {
+            _now += elapsed;
+            (_timer ?? throw new InvalidOperationException("The timer has not been created.")).Fire();
+        }
+    }
+
+    private sealed class ManualTimer(TimerCallback callback, object? state) : ITimer
+    {
+        private bool _disposed;
+
+        public bool Change(TimeSpan dueTime, TimeSpan period) => !_disposed;
+
+        public void Dispose() => _disposed = true;
+
+        public ValueTask DisposeAsync()
+        {
+            Dispose();
+            return ValueTask.CompletedTask;
+        }
+
+        public void Fire()
+        {
+            if (!_disposed)
+            {
+                callback(state);
+            }
+        }
     }
 
     private sealed class FakeProcessSnapshotSource : IProcessSnapshotSource
@@ -319,11 +494,17 @@ public sealed class ControllerLoopTests
 
     private sealed class FakeLightingBackend : ILightingBackend
     {
+        private TaskCompletionSource? _applyStarted;
+        private TaskCompletionSource? _releaseApply;
+
         public int AcquireCount { get; private set; }
         public int ReleaseCount { get; private set; }
         public int AcquireErrorsRemaining { get; set; }
+        public int ReleaseErrorsRemaining { get; set; }
+        public bool IsAcquired { get; private set; }
         public Action? AfterApply { get; set; }
         public List<AppliedLighting> Applied { get; } = [];
+        public Task ApplyStarted => _applyStarted?.Task ?? Task.CompletedTask;
 
         public ValueTask AcquireAsync(CancellationToken cancellationToken)
         {
@@ -334,17 +515,29 @@ public sealed class ControllerLoopTests
                 throw new InvalidOperationException("acquire failed");
             }
 
+            IsAcquired = true;
             return ValueTask.CompletedTask;
         }
 
         public ValueTask<IReadOnlyList<LightingDevice>> EnumerateAsync(CancellationToken cancellationToken) =>
             ValueTask.FromResult<IReadOnlyList<LightingDevice>>([]);
 
-        public ValueTask ApplyAsync(LightingFrame frame, ChannelMapping mapping, CancellationToken cancellationToken)
+        public async ValueTask ApplyAsync(LightingFrame frame, ChannelMapping mapping, CancellationToken cancellationToken)
         {
+            _applyStarted?.TrySetResult();
+            if (_releaseApply is not null)
+            {
+                await _releaseApply.Task.WaitAsync(cancellationToken);
+                _releaseApply = null;
+            }
+
+            if (!IsAcquired)
+            {
+                throw new InvalidOperationException("lighting is not acquired");
+            }
+
             Applied.Add(new(frame, mapping));
             AfterApply?.Invoke();
-            return ValueTask.CompletedTask;
         }
 
         public ValueTask IdentifyAsync(CancellationToken cancellationToken) => ValueTask.CompletedTask;
@@ -352,8 +545,23 @@ public sealed class ControllerLoopTests
         public ValueTask ReleaseAsync(CancellationToken cancellationToken)
         {
             ReleaseCount++;
+            IsAcquired = false;
+            if (ReleaseErrorsRemaining > 0)
+            {
+                ReleaseErrorsRemaining--;
+                throw new InvalidOperationException("release failed after ownership was cleared");
+            }
+
             return ValueTask.CompletedTask;
         }
+
+        public void BlockNextApply()
+        {
+            _applyStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            _releaseApply = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        public void ReleaseApply() => _releaseApply!.TrySetResult();
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
@@ -363,8 +571,19 @@ public sealed class ControllerLoopTests
     private sealed class FakeRuntimeNotifier : IRuntimeNotifier
     {
         public List<Notification> Items { get; } = [];
+        public int AttemptCount { get; private set; }
+        public bool Throw { get; set; }
 
-        public void Notify(string key, string message) => Items.Add(new(key, message));
+        public void Notify(string key, string message)
+        {
+            AttemptCount++;
+            if (Throw)
+            {
+                throw new InvalidOperationException("notification failed");
+            }
+
+            Items.Add(new(key, message));
+        }
     }
 
     private sealed record Notification(string Key, string Message);
@@ -372,9 +591,19 @@ public sealed class ControllerLoopTests
     private sealed class FakeSanitizedAppLogger : ISanitizedAppLogger
     {
         public List<LogEntry> Entries { get; } = [];
+        public int AttemptCount { get; private set; }
+        public bool Throw { get; set; }
 
-        public void LogError(string eventName, string errorType) =>
+        public void LogError(string eventName, string errorType)
+        {
+            AttemptCount++;
+            if (Throw)
+            {
+                throw new InvalidOperationException("logger failed");
+            }
+
             Entries.Add(new(eventName, errorType));
+        }
     }
 
     private sealed record LogEntry(string EventName, string ErrorType);
