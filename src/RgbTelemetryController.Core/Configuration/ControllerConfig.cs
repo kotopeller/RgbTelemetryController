@@ -35,6 +35,8 @@ public sealed record ChannelMapping
 public sealed record ControllerConfig
 {
     public const int CurrentSchemaVersion = 1;
+    private const double MinimumTimingSeconds = 0.001;
+    private const double MaximumTimingSeconds = 86400;
 
     public int SchemaVersion { get; init; } = CurrentSchemaVersion;
 
@@ -70,19 +72,25 @@ public sealed record ControllerConfig
             throw new ArgumentOutOfRangeException(nameof(LastMode), "The operating mode must be valid.");
         }
 
-        if (!double.IsFinite(SampleIntervalSeconds) || SampleIntervalSeconds <= 0)
+        if (!IsSafeTimingSeconds(SampleIntervalSeconds))
         {
-            throw new ArgumentOutOfRangeException(nameof(SampleIntervalSeconds), "The sample interval must be finite and positive.");
+            throw new ArgumentOutOfRangeException(
+                nameof(SampleIntervalSeconds),
+                "The sample interval must be between 0.001 and 86400 seconds.");
         }
 
-        if (!double.IsFinite(SmoothingTimeConstantSeconds) || SmoothingTimeConstantSeconds <= 0)
+        if (!IsSafeTimingSeconds(SmoothingTimeConstantSeconds))
         {
-            throw new ArgumentOutOfRangeException(nameof(SmoothingTimeConstantSeconds), "The smoothing time constant must be finite and positive.");
+            throw new ArgumentOutOfRangeException(
+                nameof(SmoothingTimeConstantSeconds),
+                "The smoothing time constant must be between 0.001 and 86400 seconds.");
         }
 
-        if (SensorHoldSeconds < 0)
+        if (SensorHoldSeconds < 1 || SensorHoldSeconds > MaximumTimingSeconds)
         {
-            throw new ArgumentOutOfRangeException(nameof(SensorHoldSeconds), "The sensor hold duration cannot be negative.");
+            throw new ArgumentOutOfRangeException(
+                nameof(SensorHoldSeconds),
+                "The sensor hold duration must be between 1 and 86400 seconds.");
         }
 
         if (RecoverySampleCount < 1)
@@ -99,4 +107,9 @@ public sealed record ControllerConfig
         ArgumentNullException.ThrowIfNull(gradient, parameterName);
         _ = new PiecewiseGradient(gradient);
     }
+
+    private static bool IsSafeTimingSeconds(double seconds) =>
+        double.IsFinite(seconds)
+        && seconds >= MinimumTimingSeconds
+        && seconds <= MaximumTimingSeconds;
 }

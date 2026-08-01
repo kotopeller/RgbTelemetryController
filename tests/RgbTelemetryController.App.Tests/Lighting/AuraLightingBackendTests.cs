@@ -79,6 +79,31 @@ public sealed class AuraLightingBackendTests
     }
 
     [Fact]
+    public async Task Blackout_sets_every_enumerated_Aura_device_to_black_without_a_channel_mapping()
+    {
+        var devices = ExpectedDevices.Append(new LightingDevice("Additional Aura Device", 8)).ToArray();
+        var fake = new FakeAuraSdkFacade(devices);
+        var backend = new AuraLightingBackend(() => fake);
+
+        try
+        {
+            await backend.AcquireAsync(CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+
+            await backend.BlackoutAsync(CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+
+            Assert.Equal(devices.Length, fake.Applications.Count);
+            Assert.Equal(
+                devices.Select(device => device.Name).Order(StringComparer.Ordinal),
+                fake.Applications.Select(application => application.DeviceName).Order(StringComparer.Ordinal));
+            Assert.All(fake.Applications, application => Assert.Equal(RgbColor.Black, application.Color));
+        }
+        finally
+        {
+            await backend.DisposeAsync().AsTask().WaitAsync(TestTimeout);
+        }
+    }
+
+    [Fact]
     public async Task Enumerate_rejects_a_renamed_required_device_instead_of_guessing()
     {
         var fake = new FakeAuraSdkFacade(
@@ -95,6 +120,10 @@ public sealed class AuraLightingBackendTests
                 () => backend.EnumerateAsync(CancellationToken.None).AsTask()).WaitAsync(TestTimeout);
 
             Assert.Equal(["AddressableStrip 3"], exception.DeviceNames);
+            Assert.Equal(ExpectedDevices.Select(device => device.Name), exception.AllowedDeviceNames);
+            Assert.Equal(
+                fake.Devices.Select(device => device.Name),
+                exception.CurrentDeviceNames);
         }
         finally
         {
@@ -120,6 +149,106 @@ public sealed class AuraLightingBackendTests
         finally
         {
             await backend.DisposeAsync().AsTask().WaitAsync(TestTimeout);
+        }
+    }
+
+    [Fact]
+    public async Task Concrete_facade_enumerates_zero_based_devices_and_includes_index_zero()
+    {
+        var worker = new AuraStaWorker();
+        var devices = ExpectedDevices
+            .Select(device => new FakeComDevice(device.Name, device.LightCount))
+            .ToArray();
+        var collection = new FakeComDeviceCollection(devices);
+        var facade = new AuraSdkFacade(() => new FakeComSdk(collection), static _ => { });
+
+        try
+        {
+            await worker.InvokeAsync(facade.Acquire, CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+
+            var enumerated = await worker.InvokeAsync(facade.Enumerate, CancellationToken.None)
+                .AsTask().WaitAsync(TestTimeout);
+
+            Assert.Equal(ExpectedDevices, enumerated);
+            Assert.Equal([0, 1, 2, 3, 4], collection.RequestedIndices);
+            Assert.DoesNotContain(collection.Count, collection.RequestedIndices);
+            Assert.All(devices, device => Assert.Equal([0], device.Lights.RequestedIndices));
+        }
+        finally
+        {
+            await worker.InvokeAsync(facade.Dispose, CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+            await worker.DisposeAsync().AsTask().WaitAsync(TestTimeout);
+        }
+    }
+
+    [Fact]
+    public async Task Concrete_facade_applies_color_to_every_zero_based_light_without_requesting_count()
+    {
+        var worker = new AuraStaWorker();
+        var device = new FakeComDevice("Vga 1", 4);
+        var facade = new AuraSdkFacade(
+            () => new FakeComSdk(new FakeComDeviceCollection([device])),
+            static _ => { });
+        var expected = new RgbColor(17, 34, 51);
+
+        try
+        {
+            await worker.InvokeAsync(facade.Acquire, CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+            _ = await worker.InvokeAsync(facade.Enumerate, CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+            device.Lights.RequestedIndices.Clear();
+
+            await worker.InvokeAsync(
+                () => facade.Apply(device.Name, expected),
+                CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+
+            Assert.Equal([0, 1, 2, 3], device.Lights.RequestedIndices);
+            Assert.DoesNotContain(device.Lights.Count, device.Lights.RequestedIndices);
+            Assert.All(
+                device.Lights.Items,
+                light => Assert.Equal(expected, new RgbColor(light.Red, light.Green, light.Blue)));
+            Assert.Equal(1, device.ApplyCount);
+        }
+        finally
+        {
+            await worker.InvokeAsync(facade.Dispose, CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+            await worker.DisposeAsync().AsTask().WaitAsync(TestTimeout);
+        }
+    }
+
+    [Fact]
+    public async Task Facade_probe_releases_lights_even_when_first_light_release_fails()
+    {
+        var worker = new AuraStaWorker();
+        var device = new FakeComDevice("Vga 1", 1);
+        var collection = new FakeComDeviceCollection([device]);
+        var sdk = new FakeComSdk(collection);
+        var releaseAttempts = new List<object>();
+        var facade = new AuraSdkFacade(
+            () => sdk,
+            value =>
+            {
+                releaseAttempts.Add(value);
+                if (ReferenceEquals(value, device.Lights.Items[0]))
+                {
+                    throw new InvalidOperationException("first light release failed");
+                }
+            });
+
+        try
+        {
+            await worker.InvokeAsync(facade.Acquire, CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+
+            var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => worker.InvokeAsync(facade.Enumerate, CancellationToken.None).AsTask()).WaitAsync(TestTimeout);
+
+            Assert.Equal("first light release failed", exception.Message);
+            Assert.Contains(device.Lights.Items[0], releaseAttempts);
+            Assert.Contains(device.Lights, releaseAttempts);
+        }
+        finally
+        {
+            await worker.InvokeAsync(facade.Dispose, CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+            await worker.DisposeAsync().AsTask().WaitAsync(TestTimeout);
         }
     }
 
@@ -481,6 +610,8 @@ public sealed class AuraLightingBackendTests
     {
         private readonly IReadOnlyList<LightingDevice> _devices = devices.ToArray();
 
+        public IReadOnlyList<LightingDevice> Devices => _devices;
+
         public ConcurrentQueue<(string DeviceName, RgbColor Color)> Applications { get; } = new();
 
         public ConcurrentQueue<(int ThreadId, ApartmentState ApartmentState)> ThreadObservations { get; } = new();
@@ -511,6 +642,15 @@ public sealed class AuraLightingBackendTests
         {
             ObserveThread();
             Applications.Enqueue((deviceName, color));
+        }
+
+        public void ApplyAll(RgbColor color)
+        {
+            ObserveThread();
+            foreach (var device in _devices)
+            {
+                Applications.Enqueue((device.Name, color));
+            }
         }
 
         public void Release()
@@ -559,9 +699,15 @@ public sealed class AuraLightingBackendTests
 
     public sealed class FakeComDeviceCollection(IReadOnlyList<FakeComDevice> devices)
     {
+        public List<int> RequestedIndices { get; } = [];
+
         public int Count => devices.Count;
 
-        public FakeComDevice Item(int index) => devices[index - 1];
+        public FakeComDevice Item(int index)
+        {
+            RequestedIndices.Add(index);
+            return devices[index];
+        }
     }
 
     public sealed class FakeComDevice(string name, int lightCount)
@@ -570,8 +716,11 @@ public sealed class AuraLightingBackendTests
 
         public FakeComLightCollection Lights { get; } = new(lightCount);
 
+        public int ApplyCount { get; private set; }
+
         public void Apply()
         {
+            ApplyCount++;
         }
     }
 
@@ -581,9 +730,17 @@ public sealed class AuraLightingBackendTests
             .Select(_ => new FakeComLight())
             .ToArray();
 
+        public IReadOnlyList<FakeComLight> Items => _lights;
+
+        public List<int> RequestedIndices { get; } = [];
+
         public int Count => _lights.Length;
 
-        public FakeComLight Item(int index) => _lights[index - 1];
+        public FakeComLight Item(int index)
+        {
+            RequestedIndices.Add(index);
+            return _lights[index];
+        }
     }
 
     public sealed class FakeComLight

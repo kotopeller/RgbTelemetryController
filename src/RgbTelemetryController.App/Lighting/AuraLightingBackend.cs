@@ -8,12 +8,29 @@ namespace RgbTelemetryController.App.Lighting;
 public sealed class AuraDeviceMismatchException : InvalidOperationException
 {
     public AuraDeviceMismatchException(IReadOnlyList<string> deviceNames)
+        : this(deviceNames, [], [])
+    {
+    }
+
+    public AuraDeviceMismatchException(
+        IReadOnlyList<string> deviceNames,
+        IReadOnlyList<string> allowedDeviceNames,
+        IReadOnlyList<string> currentDeviceNames)
         : base($"Required Aura devices are missing, duplicated, or have no usable lights: {string.Join(", ", deviceNames)}.")
     {
-        DeviceNames = deviceNames;
+        ArgumentNullException.ThrowIfNull(deviceNames);
+        ArgumentNullException.ThrowIfNull(allowedDeviceNames);
+        ArgumentNullException.ThrowIfNull(currentDeviceNames);
+        DeviceNames = deviceNames.ToArray();
+        AllowedDeviceNames = allowedDeviceNames.ToArray();
+        CurrentDeviceNames = currentDeviceNames.ToArray();
     }
 
     public IReadOnlyList<string> DeviceNames { get; }
+
+    public IReadOnlyList<string> AllowedDeviceNames { get; }
+
+    public IReadOnlyList<string> CurrentDeviceNames { get; }
 }
 
 public sealed class AuraLightingBackend : ILightingBackend
@@ -84,6 +101,11 @@ public sealed class AuraLightingBackend : ILightingBackend
         return _worker.InvokeAsync(IdentifyCore, cancellationToken);
     }
 
+    public ValueTask BlackoutAsync(CancellationToken cancellationToken)
+    {
+        return _worker.InvokeAsync(BlackoutCore, cancellationToken);
+    }
+
     public ValueTask ReleaseAsync(CancellationToken cancellationToken)
     {
         return _worker.InvokeAsync(ReleaseCore, cancellationToken);
@@ -128,7 +150,10 @@ public sealed class AuraLightingBackend : ILightingBackend
         if (mismatches.Length > 0)
         {
             _devicesValidated = false;
-            throw new AuraDeviceMismatchException(mismatches);
+            throw new AuraDeviceMismatchException(
+                mismatches,
+                RequiredDeviceNames,
+                devices.Select(device => device.Name).ToArray());
         }
 
         _devicesValidated = true;
@@ -151,6 +176,14 @@ public sealed class AuraLightingBackend : ILightingBackend
         facade.Apply($"{StripPrefix}1", RgbColor.Red);
         facade.Apply($"{StripPrefix}2", RgbColor.Green);
         facade.Apply($"{StripPrefix}3", RgbColor.Blue);
+    }
+
+    private void BlackoutCore()
+    {
+        var facade = RequireAcquiredFacade();
+        _ = facade.Enumerate();
+        _devicesValidated = false;
+        facade.ApplyAll(RgbColor.Black);
     }
 
     private IAuraSdkFacade RequireValidatedFacade()

@@ -233,7 +233,8 @@ public sealed class AppHost : IAsyncDisposable
             TelemetryColorPolicy.Create(config),
             dependencies.Notifier,
             dependencies.Logger,
-            dependencies.TimeProvider);
+            dependencies.TimeProvider,
+            dependencies.ConfigStore);
 
         return new AppHost(
             controller,

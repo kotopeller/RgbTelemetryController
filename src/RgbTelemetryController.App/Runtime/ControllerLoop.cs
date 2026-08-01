@@ -1,3 +1,5 @@
+using RgbTelemetryController.App.Configuration;
+using RgbTelemetryController.App.Lighting;
 using RgbTelemetryController.Core.Abstractions;
 using RgbTelemetryController.Core.Configuration;
 using RgbTelemetryController.Core.Lighting;
@@ -35,6 +37,7 @@ public sealed class ControllerLoop
     private readonly IRuntimeNotifier _notifier;
     private readonly ISanitizedAppLogger _logger;
     private readonly TimeProvider _timeProvider;
+    private readonly IControllerConfigStore? _configStore;
     private readonly MetricTracker _cpuPackageTracker;
     private readonly MetricTracker _gpuCoreTracker;
     private readonly MetricTracker _cpuLoadTracker;
@@ -42,11 +45,15 @@ public sealed class ControllerLoop
     private readonly double _criticalTemperatureC;
     private readonly double _criticalLoadPercent;
     private readonly SemaphoreSlim _iterationGate = new(1, 1);
+    private readonly SemaphoreSlim _identificationGate = new(1, 1);
     private readonly object _stateGate = new();
     private readonly HashSet<string> _missingMetrics = new(StringComparer.Ordinal);
     private ControllerRuntimeState _state;
     private bool _lightingAcquired;
     private string? _activeConflict;
+    private bool _identificationActive;
+    private CancellationTokenSource? _activeIdentificationCancellation;
+    private bool _auraMismatchNotified;
 
     public ControllerLoop(
         ConflictDetector conflictDetector,
@@ -56,7 +63,8 @@ public sealed class ControllerLoop
         TelemetryColorPolicy colorPolicy,
         IRuntimeNotifier notifier,
         ISanitizedAppLogger logger,
-        TimeProvider timeProvider)
+        TimeProvider timeProvider,
+        IControllerConfigStore? configStore = null)
     {
         _conflictDetector = conflictDetector ?? throw new ArgumentNullException(nameof(conflictDetector));
         _telemetrySource = telemetrySource ?? throw new ArgumentNullException(nameof(telemetrySource));
@@ -66,6 +74,7 @@ public sealed class ControllerLoop
         _notifier = notifier ?? throw new ArgumentNullException(nameof(notifier));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
+        _configStore = configStore;
 
         _config.Validate();
         _criticalTemperatureC = _config.TemperatureGradient[^1].Value;
@@ -87,6 +96,14 @@ public sealed class ControllerLoop
         }
     }
 
+    public ControllerConfig GetConfigSnapshot()
+    {
+        lock (_stateGate)
+        {
+            return _config;
+        }
+    }
+
     public async ValueTask SetModeAsync(OperatingMode mode, CancellationToken cancellationToken)
     {
         if (!Enum.IsDefined(mode))
@@ -97,6 +114,7 @@ public sealed class ControllerLoop
         await _iterationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            SetConfig(_config with { LastMode = mode });
             UpdateState(state => state with { Mode = mode });
         }
         finally
@@ -111,44 +129,108 @@ public sealed class ControllerLoop
     {
         ArgumentNullException.ThrowIfNull(showDialogAsync);
 
-        await _iterationGate.WaitAsync(cancellationToken);
+        await _identificationGate.WaitAsync(cancellationToken);
+        using var conflictCancellation = new CancellationTokenSource();
+        using var linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(
+            cancellationToken,
+            conflictCancellation.Token);
         var lightingReady = false;
         try
         {
-            if (!await RefreshConflictStateAsync(cancellationToken))
-            {
-                return false;
-            }
-
-            lightingReady = await EnsureLightingAcquiredAsync(cancellationToken);
-            if (!lightingReady)
-            {
-                return false;
-            }
-
-            await _lightingBackend.IdentifyAsync(cancellationToken);
-            var mapping = await showDialogAsync(cancellationToken);
-            if (mapping is null)
-            {
-                return false;
-            }
-
-            _config = _config with { Channels = mapping };
-            return true;
-        }
-        finally
-        {
+            await _iterationGate.WaitAsync(cancellationToken);
             try
             {
-                if (lightingReady)
+                if (!await RefreshConflictStateAsync(cancellationToken))
                 {
-                    await RestoreAfterIdentificationAsync();
+                    return false;
                 }
+
+                lightingReady = await EnsureLightingAcquiredAsync(cancellationToken);
+                if (!lightingReady)
+                {
+                    return false;
+                }
+
+                try
+                {
+                    await _lightingBackend.IdentifyAsync(linkedCancellation.Token);
+                }
+                catch (AuraDeviceMismatchException exception)
+                {
+                    await HandleAuraDeviceMismatchAsync(exception).ConfigureAwait(false);
+                    return false;
+                }
+                catch
+                {
+                    await RestoreAfterIdentificationAsync().ConfigureAwait(false);
+                    throw;
+                }
+
+                _activeIdentificationCancellation = conflictCancellation;
+                _identificationActive = true;
             }
             finally
             {
                 _iterationGate.Release();
             }
+
+            ChannelMapping? mapping = null;
+            var dialogCompleted = false;
+            var canceledForConflict = false;
+            var identificationSucceeded = false;
+            try
+            {
+                try
+                {
+                    mapping = await showDialogAsync(linkedCancellation.Token);
+                    dialogCompleted = true;
+                }
+                catch (OperationCanceledException) when (
+                    conflictCancellation.IsCancellationRequested
+                    && !cancellationToken.IsCancellationRequested)
+                {
+                    canceledForConflict = true;
+                    dialogCompleted = true;
+                }
+            }
+            finally
+            {
+                await _iterationGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                try
+                {
+                    identificationSucceeded = dialogCompleted
+                        && !canceledForConflict
+                        && !conflictCancellation.IsCancellationRequested
+                        && _activeConflict is null
+                        && mapping is not null;
+                    if (identificationSucceeded)
+                    {
+                        SetConfig(_config with { Channels = mapping });
+                        _auraMismatchNotified = false;
+                    }
+
+                    if (ReferenceEquals(_activeIdentificationCancellation, conflictCancellation))
+                    {
+                        _activeIdentificationCancellation = null;
+                        _identificationActive = false;
+                    }
+
+                    if (lightingReady)
+                    {
+                        await RestoreAfterIdentificationAsync().ConfigureAwait(false);
+                    }
+                }
+                finally
+                {
+                    _iterationGate.Release();
+                }
+            }
+
+            return identificationSucceeded;
+        }
+        finally
+        {
+            _identificationGate.Release();
         }
     }
 
@@ -206,7 +288,14 @@ public sealed class ControllerLoop
             return;
         }
 
-        if (_config.Channels is not null && !await EnsureLightingAcquiredAsync(cancellationToken).ConfigureAwait(false))
+        if (_identificationActive)
+        {
+            return;
+        }
+
+        var mode = GetStateSnapshot().Mode;
+        var requiresLighting = _config.Channels is not null || mode == OperatingMode.AllOff;
+        if (requiresLighting && !await EnsureLightingAcquiredAsync(cancellationToken).ConfigureAwait(false))
         {
             return;
         }
@@ -230,13 +319,36 @@ public sealed class ControllerLoop
         UpdateMissingNotifications(tracked);
         UpdateTelemetryState(tracked);
 
-        if (_config.Channels is null || !_lightingAcquired)
+        if (!_lightingAcquired)
+        {
+            return;
+        }
+
+        if (mode == OperatingMode.AllOff)
+        {
+            try
+            {
+                await _lightingBackend.BlackoutAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception exception)
+            {
+                LogError("lighting-blackout", exception);
+            }
+
+            return;
+        }
+
+        if (_config.Channels is null)
         {
             return;
         }
 
         var colors = _colorPolicy.Map(tracked);
-        var frame = LightingPolicy.Build(GetStateSnapshot().Mode, colors, _config.MotherboardEnabled);
+        var frame = LightingPolicy.Build(mode, colors, _config.MotherboardEnabled);
         try
         {
             await _lightingBackend.ApplyAsync(frame, _config.Channels, cancellationToken).ConfigureAwait(false);
@@ -244,6 +356,10 @@ public sealed class ControllerLoop
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
+        }
+        catch (AuraDeviceMismatchException exception)
+        {
+            await HandleAuraDeviceMismatchAsync(exception).ConfigureAwait(false);
         }
         catch (Exception exception)
         {
@@ -253,6 +369,8 @@ public sealed class ControllerLoop
 
     private async ValueTask SuspendForConflictAsync(string conflict, CancellationToken cancellationToken)
     {
+        CancelActiveIdentification();
+
         if (!string.Equals(_activeConflict, conflict, StringComparison.OrdinalIgnoreCase))
         {
             _activeConflict = conflict;
@@ -378,13 +496,66 @@ public sealed class ControllerLoop
 
     private async ValueTask RestoreAfterIdentificationAsync()
     {
-        if (_config.Channels is null)
+        if (_config.Channels is null && GetStateSnapshot().Mode != OperatingMode.AllOff)
         {
             await ReleaseLightingAsync(CancellationToken.None).ConfigureAwait(false);
             return;
         }
 
         await RunIterationCoreAsync(_timeProvider.GetUtcNow(), CancellationToken.None).ConfigureAwait(false);
+    }
+
+    private void CancelActiveIdentification()
+    {
+        if (_activeIdentificationCancellation is null
+            || _activeIdentificationCancellation.IsCancellationRequested)
+        {
+            return;
+        }
+
+        try
+        {
+            _activeIdentificationCancellation.Cancel();
+        }
+        catch (Exception exception)
+        {
+            LogError("identification-cancel", exception);
+        }
+    }
+
+    private async ValueTask HandleAuraDeviceMismatchAsync(AuraDeviceMismatchException exception)
+    {
+        if (_lightingAcquired)
+        {
+            await ReleaseLightingAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+
+        var invalidated = _config with { Channels = null };
+        SetConfig(invalidated);
+        if (_configStore is not null)
+        {
+            try
+            {
+                await _configStore.SaveAsync(invalidated, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception saveException)
+            {
+                LogError("mapping-invalidation-save", saveException);
+            }
+        }
+
+        if (_auraMismatchNotified)
+        {
+            return;
+        }
+
+        _auraMismatchNotified = true;
+        LogError("aura-device-mismatch", exception);
+        NotifyBestEffort(
+            "aura-device-mismatch",
+            $"Aura device mapping is invalid. Allowed devices: {FormatDeviceNames(exception.AllowedDeviceNames)}. "
+            + $"Current devices: {FormatDeviceNames(exception.CurrentDeviceNames)}. "
+            + "Run Identify ARGB channels after checking the Aura devices.");
     }
 
     private async ValueTask ReleaseLightingAsync(CancellationToken cancellationToken)
@@ -421,6 +592,14 @@ public sealed class ControllerLoop
         }
     }
 
+    private void SetConfig(ControllerConfig config)
+    {
+        lock (_stateGate)
+        {
+            _config = config;
+        }
+    }
+
     private MetricTracker CreateTemperatureTracker(TimeSpan timeConstant, TimeSpan holdDuration) => new(
         timeConstant,
         holdDuration,
@@ -442,6 +621,9 @@ public sealed class ControllerLoop
 
     private static string ConflictNotificationKey(string processName) =>
         $"conflict:{Path.GetFileNameWithoutExtension(processName).ToLowerInvariant()}";
+
+    private static string FormatDeviceNames(IReadOnlyList<string> deviceNames) =>
+        deviceNames.Count == 0 ? "<none>" : string.Join(", ", deviceNames);
 
     private void NotifyBestEffort(string key, string message)
     {

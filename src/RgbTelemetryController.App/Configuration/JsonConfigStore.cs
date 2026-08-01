@@ -12,12 +12,22 @@ public interface IControllerConfigStore
     Task SaveAsync(ControllerConfig config, CancellationToken cancellationToken);
 }
 
+internal interface IConfigFileSystem
+{
+    bool FileExists(string path);
+
+    void MoveFile(string sourcePath, string destinationPath, bool overwrite);
+
+    void DeleteFile(string path);
+}
+
 public sealed class JsonConfigStore : IControllerConfigStore
 {
     private const string ConfigFileName = "config.json";
     private readonly string _configPath;
     private readonly string _temporaryPath;
     private readonly TimeProvider _timeProvider;
+    private readonly IConfigFileSystem _fileSystem;
     private readonly SemaphoreSlim _saveGate = new(1, 1);
     private readonly JsonSerializerOptions _jsonOptions = new()
     {
@@ -27,20 +37,30 @@ public sealed class JsonConfigStore : IControllerConfigStore
     };
 
     public JsonConfigStore(string directoryPath, TimeProvider timeProvider)
+        : this(directoryPath, timeProvider, PhysicalConfigFileSystem.Instance)
+    {
+    }
+
+    internal JsonConfigStore(
+        string directoryPath,
+        TimeProvider timeProvider,
+        IConfigFileSystem fileSystem)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(directoryPath);
         ArgumentNullException.ThrowIfNull(timeProvider);
+        ArgumentNullException.ThrowIfNull(fileSystem);
 
         _configPath = Path.Combine(directoryPath, ConfigFileName);
         _temporaryPath = Path.Combine(directoryPath, $"{ConfigFileName}.tmp");
         _timeProvider = timeProvider;
+        _fileSystem = fileSystem;
     }
 
     public async Task<ControllerConfig> LoadOrCreateAsync(CancellationToken cancellationToken)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(_configPath)!);
 
-        if (!File.Exists(_configPath))
+        if (!_fileSystem.FileExists(_configPath))
         {
             var defaults = ControllerConfig.CreateDefault();
             await SaveAsync(defaults, cancellationToken);
@@ -89,6 +109,7 @@ public sealed class JsonConfigStore : IControllerConfigStore
         {
             Directory.CreateDirectory(Path.GetDirectoryName(_configPath)!);
 
+            Exception? primaryFailure = null;
             try
             {
                 await using (var stream = new FileStream(
@@ -104,13 +125,25 @@ public sealed class JsonConfigStore : IControllerConfigStore
                     stream.Flush(flushToDisk: true);
                 }
 
-                File.Move(_temporaryPath, _configPath, overwrite: true);
+                _fileSystem.MoveFile(_temporaryPath, _configPath, overwrite: true);
+            }
+            catch (Exception exception)
+            {
+                primaryFailure = exception;
+                throw;
             }
             finally
             {
-                if (File.Exists(_temporaryPath))
+                try
                 {
-                    File.Delete(_temporaryPath);
+                    if (_fileSystem.FileExists(_temporaryPath))
+                    {
+                        _fileSystem.DeleteFile(_temporaryPath);
+                    }
+                }
+                catch when (primaryFailure is not null)
+                {
+                    // Preserve the primary save failure after making a best-effort cleanup attempt.
                 }
             }
         }
@@ -180,10 +213,10 @@ public sealed class JsonConfigStore : IControllerConfigStore
 
             try
             {
-                File.Move(_configPath, candidate);
+                _fileSystem.MoveFile(_configPath, candidate, overwrite: false);
                 return;
             }
-            catch (IOException) when (File.Exists(_configPath) && File.Exists(candidate))
+            catch (IOException) when (_fileSystem.FileExists(_configPath) && _fileSystem.FileExists(candidate))
             {
                 suffix++;
             }
@@ -192,14 +225,32 @@ public sealed class JsonConfigStore : IControllerConfigStore
 
     private static int GetSourceVersion(JsonElement root)
     {
+        int? sourceVersion = null;
         foreach (var property in root.EnumerateObject())
         {
             if (string.Equals(property.Name, nameof(ControllerConfig.SchemaVersion), StringComparison.OrdinalIgnoreCase))
             {
-                return property.Value.GetInt32();
+                if (sourceVersion is not null)
+                {
+                    throw new FormatException("The configuration contains duplicate schema version properties.");
+                }
+
+                sourceVersion = property.Value.GetInt32();
             }
         }
 
-        return 0;
+        return sourceVersion ?? 0;
+    }
+
+    private sealed class PhysicalConfigFileSystem : IConfigFileSystem
+    {
+        public static PhysicalConfigFileSystem Instance { get; } = new();
+
+        public bool FileExists(string path) => File.Exists(path);
+
+        public void MoveFile(string sourcePath, string destinationPath, bool overwrite) =>
+            File.Move(sourcePath, destinationPath, overwrite);
+
+        public void DeleteFile(string path) => File.Delete(path);
     }
 }

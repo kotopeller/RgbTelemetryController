@@ -28,10 +28,10 @@ public sealed class TrayCommandModel
         _controller = controller ?? throw new ArgumentNullException(nameof(controller));
         _configStore = configStore ?? throw new ArgumentNullException(nameof(configStore));
         _mappingDialog = mappingDialog ?? throw new ArgumentNullException(nameof(mappingDialog));
-        Config = config ?? throw new ArgumentNullException(nameof(config));
+        ArgumentNullException.ThrowIfNull(config);
     }
 
-    public ControllerConfig Config { get; private set; }
+    public ControllerConfig Config => _controller.GetConfigSnapshot();
 
     public bool IsModeChecked(OperatingMode mode) =>
         _controller.GetStateSnapshot().Mode == mode;
@@ -44,7 +44,6 @@ public sealed class TrayCommandModel
             var updated = Config with { LastMode = mode };
             await _configStore.SaveAsync(updated, cancellationToken);
             await _controller.SetModeAsync(mode, CancellationToken.None);
-            Config = updated;
         }
         finally
         {
@@ -75,7 +74,6 @@ public sealed class TrayCommandModel
 
         var updated = Config with { Channels = mapping };
         await _configStore.SaveAsync(updated, cancellationToken);
-        Config = updated;
         return mapping;
     }
 }

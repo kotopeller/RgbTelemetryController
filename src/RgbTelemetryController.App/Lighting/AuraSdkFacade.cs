@@ -15,6 +15,8 @@ internal interface IAuraSdkFacade : IDisposable
 
     void Apply(string deviceName, RgbColor color);
 
+    void ApplyAll(RgbColor color);
+
     void Release();
 }
 
@@ -87,7 +89,7 @@ internal sealed class AuraSdkFacade : IAuraSdkFacade
             var count = Convert.ToInt32(((dynamic)_devicesCollection).Count, CultureInfo.InvariantCulture);
             var result = new List<LightingDevice>(Math.Max(0, count));
 
-            for (var index = 1; index <= count; index++)
+            for (var index = 0; index < count; index++)
             {
                 object? device = ((dynamic)_devicesCollection).Item(index);
                 if (device is null)
@@ -135,6 +137,31 @@ internal sealed class AuraSdkFacade : IAuraSdkFacade
             throw new InvalidOperationException($"Aura device '{deviceName}' has not been enumerated.");
         }
 
+        ApplyToDevice(device, deviceName, color);
+    }
+
+    public void ApplyAll(RgbColor color)
+    {
+        _ = RequireSdk();
+        Exception? firstFailure = null;
+        foreach (var device in _ownedDevices)
+        {
+            try
+            {
+                var name = Convert.ToString(((dynamic)device).Name, CultureInfo.InvariantCulture) ?? string.Empty;
+                ApplyToDevice(device, name, color);
+            }
+            catch (Exception exception)
+            {
+                firstFailure ??= exception;
+            }
+        }
+
+        ThrowIfFailure(firstFailure);
+    }
+
+    private void ApplyToDevice(object device, string deviceName, RgbColor color)
+    {
         object? lights = null;
         try
         {
@@ -146,7 +173,7 @@ internal sealed class AuraSdkFacade : IAuraSdkFacade
                 throw new InvalidOperationException($"Aura device '{deviceName}' has no usable lights.");
             }
 
-            for (var index = 1; index <= count; index++)
+            for (var index = 0; index < count; index++)
             {
                 object? light = null;
                 try
@@ -250,22 +277,21 @@ internal sealed class AuraSdkFacade : IAuraSdkFacade
     {
         object? lights = null;
         object? firstLight = null;
+        Exception? failure = null;
+        var usableLightCount = 0;
         try
         {
             lights = ((dynamic)device).Lights;
-            if (lights is null)
+            if (lights is not null)
             {
-                return 0;
-            }
+                var count = Convert.ToInt32(((dynamic)lights).Count, CultureInfo.InvariantCulture);
+                if (count > 0)
+                {
+                    firstLight = ((dynamic)lights).Item(0);
+                    usableLightCount = firstLight is null ? 0 : count;
+                }
 
-            var count = Convert.ToInt32(((dynamic)lights).Count, CultureInfo.InvariantCulture);
-            if (count <= 0)
-            {
-                return 0;
             }
-
-            firstLight = ((dynamic)lights).Item(1);
-            return firstLight is null ? 0 : count;
         }
         catch (Exception exception) when (exception is COMException
                                            or RuntimeBinderException
@@ -274,13 +300,35 @@ internal sealed class AuraSdkFacade : IAuraSdkFacade
                                            or FormatException
                                            or OverflowException)
         {
-            return 0;
+            usableLightCount = 0;
+        }
+        catch (Exception exception)
+        {
+            failure = exception;
         }
         finally
         {
-            FinalRelease(firstLight);
-            FinalRelease(lights);
+            try
+            {
+                FinalRelease(firstLight);
+            }
+            catch (Exception exception)
+            {
+                failure ??= exception;
+            }
+
+            try
+            {
+                FinalRelease(lights);
+            }
+            catch (Exception exception)
+            {
+                failure ??= exception;
+            }
         }
+
+        ThrowIfFailure(failure);
+        return usableLightCount;
     }
 
     private Exception? ReleaseEnumeratedDevices(Exception? firstFailure = null)

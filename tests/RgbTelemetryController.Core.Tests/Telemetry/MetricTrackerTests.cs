@@ -74,6 +74,43 @@ public sealed class MetricTrackerTests
         Assert.Equal(49.19497285804448, result.Value!.Value, 12);
     }
 
+    [Fact]
+    public void One_second_timestamp_rollback_resets_smoothing_to_the_raw_sample()
+    {
+        var tracker = CreateTracker();
+        tracker.Update(20, Start, false);
+
+        var result = tracker.Update(80, Start.AddSeconds(-1), false);
+
+        Assert.Equal(MetricStatus.Valid, result.Status);
+        Assert.Equal(80, result.Value);
+        Assert.True(double.IsFinite(result.Value!.Value));
+    }
+
+    [Fact]
+    public void Large_timestamp_rollback_does_not_extend_the_missing_value_hold_window()
+    {
+        var tracker = CreateTracker();
+        tracker.Update(40, Start, false);
+
+        var result = tracker.Update(null, Start.AddDays(-30), false);
+
+        Assert.Equal(MetricStatus.Missing, result.Status);
+        Assert.Null(result.Value);
+    }
+
+    [Fact]
+    public void Extreme_finite_samples_never_create_a_non_finite_smoothed_value()
+    {
+        var tracker = CreateTracker();
+        tracker.Update(-double.MaxValue, Start, false);
+
+        var result = tracker.Update(double.MaxValue, Start.AddSeconds(1), false);
+
+        Assert.Equal(MetricStatus.Valid, result.Status);
+        Assert.True(double.IsFinite(result.Value!.Value));
+    }
+
     [Theory]
     [InlineData(double.NaN)]
     [InlineData(double.PositiveInfinity)]

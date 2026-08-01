@@ -11,6 +11,8 @@ namespace RgbTelemetryController.App.Tests.Tray;
 
 public sealed class TrayCommandTests
 {
+    private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(5);
+
     [Theory]
     [InlineData(OperatingMode.Dynamic)]
     [InlineData(OperatingMode.InteriorOnly)]
@@ -90,30 +92,46 @@ public sealed class TrayCommandTests
     }
 
     [Fact]
-    public async Task Identification_keeps_periodic_output_paused_until_saved_mapping_is_installed()
+    public async Task Identification_pauses_normal_output_while_periodic_conflict_scans_remain_live()
     {
         var fixture = TrayFixture.Create();
         var savedMapping = new ChannelMapping(ArgbChannel.Strip2, ArgbChannel.Strip3, ArgbChannel.Strip1);
         fixture.Dialog.Block(savedMapping);
+        using var cancellation = new CancellationTokenSource();
 
-        var identification = fixture.Commands.IdentifyChannelsAsync(CancellationToken.None);
-        await fixture.Dialog.ShowStarted;
-        var periodicIteration = fixture.Controller.RunIterationAsync(fixture.Now, CancellationToken.None).AsTask();
-        await Task.Yield();
+        var identification = fixture.Commands.IdentifyChannelsAsync(cancellation.Token);
+        try
+        {
+            await fixture.Dialog.ShowStarted.WaitAsync(TestTimeout);
 
-        Assert.False(periodicIteration.IsCompleted);
-        Assert.Equal(["identify"], fixture.Lighting.Events);
-        Assert.Empty(fixture.Lighting.Applied);
+            await fixture.Controller.RunIterationAsync(fixture.Now, CancellationToken.None)
+                .AsTask().WaitAsync(TestTimeout);
+            Assert.Equal(["identify"], fixture.Lighting.Events);
+            Assert.Empty(fixture.Lighting.Applied);
 
-        fixture.Dialog.Complete();
-        Assert.True(await identification);
-        await periodicIteration;
+            fixture.Processes.Set("iCUE");
+            await fixture.Controller.RunIterationAsync(fixture.Now.AddSeconds(1), CancellationToken.None)
+                .AsTask().WaitAsync(TestTimeout);
 
-        Assert.Equal(savedMapping, fixture.Config.Channels);
-        Assert.Equal(savedMapping, Assert.Single(fixture.Store.Saved).Channels);
-        Assert.All(fixture.Lighting.Applied, applied => Assert.Equal(savedMapping, applied.Mapping));
-        Assert.Equal("identify", fixture.Lighting.Events[0]);
-        Assert.All(fixture.Lighting.Events.Skip(1), item => Assert.Equal("apply", item));
+            Assert.False(await identification.WaitAsync(TestTimeout));
+            Assert.True(fixture.Dialog.CancellationObserved);
+            Assert.Empty(fixture.Store.Saved);
+            Assert.Equal(1, fixture.Lighting.ReleaseCount);
+            Assert.False(fixture.Lighting.IsAcquired);
+            Assert.True(fixture.Controller.GetStateSnapshot().IsSuspended);
+        }
+        finally
+        {
+            cancellation.Cancel();
+            fixture.Dialog.Complete();
+            try
+            {
+                await identification.WaitAsync(TestTimeout);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }
     }
 
     [Fact]
@@ -125,9 +143,8 @@ public sealed class TrayCommandTests
         Assert.False(await fixture.Commands.IdentifyChannelsAsync(CancellationToken.None));
 
         Assert.Empty(fixture.Store.Saved);
-        var restored = Assert.Single(fixture.Lighting.Applied);
-        Assert.Equal(fixture.Config.Channels, restored.Mapping);
-        Assert.All(restored.Frame.AllColors, color => Assert.Equal(RgbColor.Black, color));
+        Assert.Empty(fixture.Lighting.Applied);
+        Assert.Equal(1, fixture.Lighting.BlackoutCount);
     }
 
     [Fact]
@@ -226,13 +243,15 @@ public sealed class TrayCommandTests
             TrayCommandModel commands,
             InMemoryConfigStore store,
             FakeLightingBackend lighting,
-            FakeDialog dialog)
+            FakeDialog dialog,
+            FakeProcessSource processes)
         {
             Controller = controller;
             Commands = commands;
             Store = store;
             Lighting = lighting;
             Dialog = dialog;
+            Processes = processes;
         }
 
         public ControllerLoop Controller { get; }
@@ -240,6 +259,7 @@ public sealed class TrayCommandTests
         public InMemoryConfigStore Store { get; }
         public FakeLightingBackend Lighting { get; }
         public FakeDialog Dialog { get; }
+        public FakeProcessSource Processes { get; }
         public ControllerConfig Config => Commands.Config;
         public DateTimeOffset Now => FixedNow;
 
@@ -259,8 +279,9 @@ public sealed class TrayCommandTests
                 RecoverySampleCount = 2
             };
             var lighting = new FakeLightingBackend();
+            var processes = new FakeProcessSource();
             var controller = new ControllerLoop(
-                new ConflictDetector(new EmptyProcessSource()),
+                new ConflictDetector(processes),
                 new FakeTelemetrySource(),
                 lighting,
                 config,
@@ -271,7 +292,7 @@ public sealed class TrayCommandTests
             var store = new InMemoryConfigStore(config);
             var dialog = new FakeDialog { Result = config.Channels };
             var commands = new TrayCommandModel(controller, store, dialog, config);
-            return new(controller, commands, store, lighting, dialog);
+            return new(controller, commands, store, lighting, dialog, processes);
         }
 
         public Task ClickModeAsync(OperatingMode mode) =>
@@ -383,12 +404,16 @@ public sealed class TrayCommandTests
         public ChannelMapping? Result { get; set; }
         public Exception? Error { get; set; }
         public Task ShowStarted => _showStarted.Task;
+        public bool CancellationObserved => Volatile.Read(ref _cancellationObserved) != 0;
+        private int _cancellationObserved;
 
         public ValueTask<ChannelMapping?> ShowAsync(
             ChannelMapping? current,
             CancellationToken cancellationToken)
         {
             _showStarted.TrySetResult();
+            _ = cancellationToken.Register(
+                () => Interlocked.Exchange(ref _cancellationObserved, 1));
             if (Error is not null)
             {
                 return ValueTask.FromException<ChannelMapping?>(Error);
@@ -412,6 +437,7 @@ public sealed class TrayCommandTests
     {
         public int AcquireCount { get; private set; }
         public int ReleaseCount { get; private set; }
+        public int BlackoutCount { get; private set; }
         public bool IsAcquired { get; private set; }
         public List<string> Events { get; } = [];
         public List<AppliedLighting> Applied { get; } = [];
@@ -444,6 +470,13 @@ public sealed class TrayCommandTests
             return ValueTask.CompletedTask;
         }
 
+        public ValueTask BlackoutAsync(CancellationToken cancellationToken)
+        {
+            Assert.True(IsAcquired);
+            BlackoutCount++;
+            return ValueTask.CompletedTask;
+        }
+
         public ValueTask ReleaseAsync(CancellationToken cancellationToken)
         {
             ReleaseCount++;
@@ -456,9 +489,13 @@ public sealed class TrayCommandTests
 
     private sealed record AppliedLighting(LightingFrame Frame, ChannelMapping Mapping);
 
-    private sealed class EmptyProcessSource : IProcessSnapshotSource
+    public sealed class FakeProcessSource : IProcessSnapshotSource
     {
-        public IReadOnlyList<string> GetProcessNames() => [];
+        private string[] _names = [];
+
+        public IReadOnlyList<string> GetProcessNames() => _names;
+
+        public void Set(params string[] names) => _names = names;
     }
 
     private sealed class FakeTelemetrySource : IHardwareTelemetrySource

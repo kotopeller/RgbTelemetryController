@@ -88,18 +88,14 @@ public sealed class TrayApplicationContext : ApplicationContext, IAppTrayLifetim
 
     public async Task StartAsync()
     {
+        StartLoop();
         if (_commands.Config.Channels is null)
         {
             NotifyUnconfiguredOnce();
-            if (await _commands.IdentifyChannelsAsync(_lifetime.Token))
-            {
-                StartLoopIfConfigured();
-            }
+            _ = await _commands.IdentifyChannelsAsync(_lifetime.Token);
 
             return;
         }
-
-        StartLoopIfConfigured();
     }
 
     internal void ScheduleStart()
@@ -196,10 +192,7 @@ public sealed class TrayApplicationContext : ApplicationContext, IAppTrayLifetim
     {
         await ExecuteUiCommandAsync(async () =>
         {
-            if (await _commands.IdentifyChannelsAsync(_lifetime.Token))
-            {
-                StartLoopIfConfigured();
-            }
+            _ = await _commands.IdentifyChannelsAsync(_lifetime.Token);
         });
     }
 
@@ -299,9 +292,9 @@ public sealed class TrayApplicationContext : ApplicationContext, IAppTrayLifetim
         }
     }
 
-    private void StartLoopIfConfigured()
+    private void StartLoop()
     {
-        if (_loopTask is null && _commands.Config.Channels is not null)
+        if (_loopTask is null)
         {
             _loopTask = _controller.RunAsync(_lifetime.Token);
         }

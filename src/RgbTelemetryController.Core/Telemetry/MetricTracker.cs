@@ -106,7 +106,13 @@ public sealed class MetricTracker
             return new TrackedMetric(null, MetricStatus.Missing);
         }
 
-        if (_lastValue is not null && _lastValidTimestamp is not null && timestamp - _lastValidTimestamp <= _holdDuration)
+        var elapsed = _lastValidTimestamp is null
+            ? TimeSpan.Zero
+            : timestamp - _lastValidTimestamp.Value;
+        if (_lastValue is not null
+            && _lastValidTimestamp is not null
+            && elapsed > TimeSpan.Zero
+            && elapsed <= _holdDuration)
         {
             return new TrackedMetric(_lastValue, MetricStatus.Held);
         }
@@ -125,8 +131,14 @@ public sealed class MetricTracker
 
     private double Smooth(double previousValue, double rawValue, TimeSpan elapsed)
     {
+        if (elapsed <= TimeSpan.Zero)
+        {
+            return rawValue;
+        }
+
         var alpha = 1 - Math.Exp(-elapsed.TotalSeconds / _timeConstant.TotalSeconds);
-        return previousValue + (alpha * (rawValue - previousValue));
+        var smoothed = previousValue + (alpha * (rawValue - previousValue));
+        return double.IsFinite(smoothed) ? smoothed : rawValue;
     }
 
     private bool IsAdmissible(double? value) =>

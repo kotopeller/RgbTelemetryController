@@ -1,3 +1,5 @@
+using RgbTelemetryController.App.Configuration;
+using RgbTelemetryController.App.Lighting;
 using RgbTelemetryController.App.Runtime;
 using RgbTelemetryController.Core.Abstractions;
 using RgbTelemetryController.Core.Color;
@@ -178,6 +180,24 @@ public sealed class ControllerLoopTests
         Assert.Equal(1, fixture.Telemetry.ReadCount);
         Assert.Equal(0, fixture.Lighting.AcquireCount);
         Assert.Empty(fixture.Lighting.Applied);
+    }
+
+    [Fact]
+    public async Task All_off_without_channel_mapping_acquires_and_blacks_out_all_devices()
+    {
+        var fixture = ControllerFixture.Create(
+            config: ControllerFixture.DefaultConfig with
+            {
+                LastMode = OperatingMode.AllOff,
+                Channels = null
+            });
+
+        await fixture.Controller.RunIterationAsync(fixture.Now, CancellationToken.None);
+
+        Assert.Equal(1, fixture.Lighting.AcquireCount);
+        Assert.Equal(1, fixture.Lighting.BlackoutCount);
+        Assert.Empty(fixture.Lighting.Applied);
+        Assert.True(fixture.Controller.GetStateSnapshot().IsLightingAcquired);
     }
 
     [Theory]
@@ -440,6 +460,74 @@ public sealed class ControllerLoopTests
         Assert.Equal(2, fixture.Lighting.Applied.Count);
     }
 
+    [Fact]
+    public async Task Aura_device_mismatch_notifies_releases_invalidates_blocks_and_recovers_once()
+    {
+        string[] allowedDevices =
+        [
+            "Vga 1",
+            "Mainboard_Master",
+            "AddressableStrip 1",
+            "AddressableStrip 2",
+            "AddressableStrip 3"
+        ];
+        string[] currentDevices =
+        [
+            "Vga 1",
+            "Mainboard_Master",
+            "AddressableStrip 1",
+            "AddressableStrip 2",
+            "AddressableStrip Renamed"
+        ];
+        var fixture = ControllerFixture.Create();
+        fixture.Lighting.NextApplyMismatch = new AuraDeviceMismatchException(
+            ["AddressableStrip 3"],
+            allowedDevices,
+            currentDevices);
+
+        await fixture.Controller.RunIterationAsync(fixture.Now, CancellationToken.None);
+
+        Assert.False(fixture.Lighting.IsAcquired);
+        Assert.Equal(1, fixture.Lighting.ReleaseCount);
+        Assert.Null(fixture.Controller.GetConfigSnapshot().Channels);
+        Assert.Null(fixture.ConfigStore.Current.Channels);
+        var invalidated = Assert.Single(fixture.ConfigStore.Saved);
+        Assert.Null(invalidated.Channels);
+        var notification = Assert.Single(fixture.Notifications.Items);
+        Assert.Equal("aura-device-mismatch", notification.Key);
+        Assert.All(allowedDevices, name => Assert.Contains(name, notification.Message, StringComparison.Ordinal));
+        Assert.All(currentDevices, name => Assert.Contains(name, notification.Message, StringComparison.Ordinal));
+
+        await fixture.Controller.RunIterationAsync(fixture.Now.AddSeconds(1), CancellationToken.None);
+
+        Assert.Equal(1, fixture.Lighting.ApplyAttempts);
+        Assert.Equal(1, fixture.Lighting.AcquireCount);
+        Assert.Single(fixture.Notifications.Items);
+
+        var recoveredMapping = new ChannelMapping(
+            ArgbChannel.Strip2,
+            ArgbChannel.Strip3,
+            ArgbChannel.Strip1);
+        var identified = await fixture.Controller.IdentifyChannelsAsync(
+            async cancellationToken =>
+            {
+                await fixture.ConfigStore.SaveAsync(
+                    fixture.ConfigStore.Current with { Channels = recoveredMapping },
+                    cancellationToken);
+                return recoveredMapping;
+            },
+            CancellationToken.None);
+
+        Assert.True(identified);
+        Assert.Equal(recoveredMapping, fixture.Controller.GetConfigSnapshot().Channels);
+        Assert.Equal(recoveredMapping, fixture.ConfigStore.Current.Channels);
+        Assert.Equal(2, fixture.Lighting.AcquireCount);
+        Assert.Equal(2, fixture.Lighting.ApplyAttempts);
+        Assert.Single(fixture.Lighting.Applied);
+        Assert.Single(fixture.Notifications.Items);
+        Assert.True(fixture.Lighting.IsAcquired);
+    }
+
     private sealed class ControllerFixture
     {
         public static readonly DateTimeOffset FixedNow = new(2026, 8, 1, 12, 0, 0, TimeSpan.Zero);
@@ -460,6 +548,7 @@ public sealed class ControllerLoopTests
             FakeLightingBackend lighting,
             FakeRuntimeNotifier notifications,
             FakeSanitizedAppLogger logger,
+            InMemoryConfigStore configStore,
             ControllerConfig config)
         {
             Controller = controller;
@@ -468,6 +557,7 @@ public sealed class ControllerLoopTests
             Lighting = lighting;
             Notifications = notifications;
             Logger = logger;
+            ConfigStore = configStore;
             Config = config;
         }
 
@@ -477,6 +567,7 @@ public sealed class ControllerLoopTests
         public FakeLightingBackend Lighting { get; }
         public FakeRuntimeNotifier Notifications { get; }
         public FakeSanitizedAppLogger Logger { get; }
+        public InMemoryConfigStore ConfigStore { get; }
         public ControllerConfig Config { get; }
         public DateTimeOffset Now => FixedNow;
 
@@ -491,6 +582,7 @@ public sealed class ControllerLoopTests
             var lighting = new FakeLightingBackend();
             var notifications = new FakeRuntimeNotifier();
             var logger = new FakeSanitizedAppLogger();
+            var configStore = new InMemoryConfigStore(config);
             var controller = new ControllerLoop(
                 new ConflictDetector(processes),
                 telemetrySource,
@@ -499,8 +591,35 @@ public sealed class ControllerLoopTests
                 TelemetryColorPolicy.Create(config),
                 notifications,
                 logger,
-                timeProvider ?? new FixedTimeProvider(FixedNow));
-            return new ControllerFixture(controller, processes, telemetrySource, lighting, notifications, logger, config);
+                timeProvider ?? new FixedTimeProvider(FixedNow),
+                configStore);
+            return new ControllerFixture(
+                controller,
+                processes,
+                telemetrySource,
+                lighting,
+                notifications,
+                logger,
+                configStore,
+                config);
+        }
+    }
+
+    private sealed class InMemoryConfigStore(ControllerConfig config) : IControllerConfigStore
+    {
+        public ControllerConfig Current { get; private set; } = config;
+
+        public List<ControllerConfig> Saved { get; } = [];
+
+        public Task<ControllerConfig> LoadOrCreateAsync(CancellationToken cancellationToken) =>
+            Task.FromResult(Current);
+
+        public Task SaveAsync(ControllerConfig updated, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Current = updated;
+            Saved.Add(updated);
+            return Task.CompletedTask;
         }
     }
 
@@ -623,6 +742,7 @@ public sealed class ControllerLoopTests
 
         public int AcquireCount { get; private set; }
         public int IdentifyCount { get; private set; }
+        public int BlackoutCount { get; private set; }
         public int ReleaseCount { get; private set; }
         public int AcquireErrorsRemaining { get; set; }
         public int ReleaseErrorsRemaining { get; set; }
@@ -632,6 +752,8 @@ public sealed class ControllerLoopTests
         public CancellationToken UnrelatedReleaseCancellationToken { get; set; }
         public Action? BeforeCanceledRelease { get; set; }
         public Action? AfterApply { get; set; }
+        public AuraDeviceMismatchException? NextApplyMismatch { get; set; }
+        public int ApplyAttempts { get; private set; }
         public List<AppliedLighting> Applied { get; } = [];
         public Task ApplyStarted => _applyStarted?.Task ?? Task.CompletedTask;
 
@@ -653,6 +775,13 @@ public sealed class ControllerLoopTests
 
         public async ValueTask ApplyAsync(LightingFrame frame, ChannelMapping mapping, CancellationToken cancellationToken)
         {
+            ApplyAttempts++;
+            if (NextApplyMismatch is { } mismatch)
+            {
+                NextApplyMismatch = null;
+                throw mismatch;
+            }
+
             _applyStarted?.TrySetResult();
             if (_releaseApply is not null)
             {
@@ -672,6 +801,18 @@ public sealed class ControllerLoopTests
         public ValueTask IdentifyAsync(CancellationToken cancellationToken)
         {
             IdentifyCount++;
+            return ValueTask.CompletedTask;
+        }
+
+        public ValueTask BlackoutAsync(CancellationToken cancellationToken)
+        {
+            if (!IsAcquired)
+            {
+                throw new InvalidOperationException("lighting is not acquired");
+            }
+
+            BlackoutCount++;
+            AfterApply?.Invoke();
             return ValueTask.CompletedTask;
         }
 

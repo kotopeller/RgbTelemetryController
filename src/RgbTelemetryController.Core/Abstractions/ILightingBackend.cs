@@ -15,5 +15,7 @@ public interface ILightingBackend : IAsyncDisposable
 
     ValueTask IdentifyAsync(CancellationToken cancellationToken);
 
+    ValueTask BlackoutAsync(CancellationToken cancellationToken);
+
     ValueTask ReleaseAsync(CancellationToken cancellationToken);
 }

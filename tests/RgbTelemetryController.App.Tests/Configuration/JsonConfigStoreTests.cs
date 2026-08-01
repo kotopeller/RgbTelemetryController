@@ -112,6 +112,46 @@ public sealed class JsonConfigStoreTests
         Assert.Single(Directory.GetFiles(temp.Path, "config.invalid-*.json"));
     }
 
+    [Theory]
+    [InlineData("SchemaVersion", "SchemaVersion")]
+    [InlineData("SchemaVersion", "schemaversion")]
+    public async Task Duplicate_case_insensitive_schema_properties_are_backed_up_and_replaced_with_defaults(
+        string firstName,
+        string secondName)
+    {
+        using var temp = new TemporaryDirectory();
+        await File.WriteAllTextAsync(
+            Path.Combine(temp.Path, "config.json"),
+            $"{{\"{firstName}\":0,\"{secondName}\":1,\"LastMode\":\"AllOff\"}}");
+        var store = new JsonConfigStore(temp.Path, TimeProvider.System);
+
+        var loaded = await store.LoadOrCreateAsync(CancellationToken.None);
+
+        Assert.Equal(ControllerConfig.CreateDefault(), loaded);
+        Assert.Single(Directory.GetFiles(temp.Path, "config.invalid-*.json"));
+    }
+
+    [Theory]
+    [InlineData("\"SampleIntervalSeconds\":1e-12")]
+    [InlineData("\"SampleIntervalSeconds\":1e100")]
+    [InlineData("\"SmoothingTimeConstantSeconds\":1e-12")]
+    [InlineData("\"SmoothingTimeConstantSeconds\":1e100")]
+    [InlineData("\"SensorHoldSeconds\":0")]
+    [InlineData("\"SensorHoldSeconds\":2147483647")]
+    public async Task Unsafe_timing_configuration_is_backed_up_and_replaced_with_defaults(string property)
+    {
+        using var temp = new TemporaryDirectory();
+        await File.WriteAllTextAsync(
+            Path.Combine(temp.Path, "config.json"),
+            $"{{\"SchemaVersion\":1,{property}}}");
+        var store = new JsonConfigStore(temp.Path, TimeProvider.System);
+
+        var loaded = await store.LoadOrCreateAsync(CancellationToken.None);
+
+        Assert.Equal(ControllerConfig.CreateDefault(), loaded);
+        Assert.Single(Directory.GetFiles(temp.Path, "config.invalid-*.json"));
+    }
+
     [Fact]
     public async Task Save_leaves_no_temporary_file()
     {
@@ -121,6 +161,40 @@ public sealed class JsonConfigStoreTests
         await store.SaveAsync(ControllerConfig.CreateDefault(), CancellationToken.None);
 
         Assert.False(File.Exists(Path.Combine(temp.Path, "config.json.tmp")));
+    }
+
+    [Fact]
+    public async Task Temporary_cleanup_failure_does_not_mask_the_primary_save_failure()
+    {
+        using var temp = new TemporaryDirectory();
+        var primaryFailure = new IOException("primary move failure");
+        var fileSystem = new FaultingConfigFileSystem(primaryFailure);
+        var store = new JsonConfigStore(temp.Path, TimeProvider.System, fileSystem);
+
+        var thrown = await Assert.ThrowsAsync<IOException>(
+            () => store.SaveAsync(ControllerConfig.CreateDefault(), CancellationToken.None));
+
+        Assert.Same(primaryFailure, thrown);
+        Assert.Equal(1, fileSystem.CleanupAttempts);
+    }
+
+    [Fact]
+    public async Task Temporary_cleanup_probe_failure_does_not_mask_the_primary_save_failure()
+    {
+        using var temp = new TemporaryDirectory();
+        var primaryFailure = new IOException("primary move failure");
+        var fileSystem = new FaultingConfigFileSystem(primaryFailure)
+        {
+            FailCleanupProbe = true
+        };
+        var store = new JsonConfigStore(temp.Path, TimeProvider.System, fileSystem);
+
+        var thrown = await Assert.ThrowsAsync<IOException>(
+            () => store.SaveAsync(ControllerConfig.CreateDefault(), CancellationToken.None));
+
+        Assert.Same(primaryFailure, thrown);
+        Assert.Equal(1, fileSystem.CleanupProbeAttempts);
+        Assert.Equal(0, fileSystem.CleanupAttempts);
     }
 
     [Fact]
@@ -160,6 +234,48 @@ public sealed class JsonConfigStoreTests
     private sealed class FixedTimeProvider(DateTimeOffset utcNow) : TimeProvider
     {
         public override DateTimeOffset GetUtcNow() => utcNow;
+    }
+
+    private sealed class FaultingConfigFileSystem(Exception primaryFailure) : IConfigFileSystem
+    {
+        public int CleanupAttempts { get; private set; }
+
+        public int CleanupProbeAttempts { get; private set; }
+
+        public bool FailCleanupProbe { get; init; }
+
+        private bool PrimaryFailureThrown { get; set; }
+
+        public bool FileExists(string path)
+        {
+            if (PrimaryFailureThrown)
+            {
+                CleanupProbeAttempts++;
+                if (FailCleanupProbe)
+                {
+                    throw new UnauthorizedAccessException("temporary cleanup probe failure");
+                }
+            }
+
+            return File.Exists(path);
+        }
+
+        public void MoveFile(string sourcePath, string destinationPath, bool overwrite)
+        {
+            if (sourcePath.EndsWith("config.json.tmp", StringComparison.Ordinal))
+            {
+                PrimaryFailureThrown = true;
+                throw primaryFailure;
+            }
+
+            File.Move(sourcePath, destinationPath, overwrite);
+        }
+
+        public void DeleteFile(string path)
+        {
+            CleanupAttempts++;
+            throw new UnauthorizedAccessException("temporary cleanup failure");
+        }
     }
 
     private sealed class TemporaryDirectory : IDisposable

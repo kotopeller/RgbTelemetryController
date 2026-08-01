@@ -52,4 +52,11 @@ public sealed class PiecewiseGradientTests
             new(double.NaN, new(0, 0, 255)),
             new(50, new(0, 255, 0))
         ]));
+
+    [Theory]
+    [InlineData(double.NaN)]
+    [InlineData(double.PositiveInfinity)]
+    [InlineData(double.NegativeInfinity)]
+    public void Map_rejects_non_finite_inputs_directly(double value) =>
+        Assert.Throws<ArgumentException>(() => Temperature.Map(value));
 }

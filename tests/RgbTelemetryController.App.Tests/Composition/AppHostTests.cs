@@ -126,6 +126,83 @@ public sealed class AppHostTests
         });
     }
 
+    [Fact]
+    public async Task First_run_mapping_cancel_still_starts_all_off_output()
+    {
+        await RunOnStaThreadAsync(() =>
+        {
+            SynchronizationContext.SetSynchronizationContext(
+                new WindowsFormsSynchronizationContext());
+            var dependencies = TestDependencies.AllFake();
+            dependencies.ConfigStore.SaveAsync(
+                dependencies.ConfigStore.Current with
+                {
+                    LastMode = OperatingMode.AllOff,
+                    Channels = null
+                },
+                CancellationToken.None).GetAwaiter().GetResult();
+            var host = AppHost.CreateForTesting(dependencies);
+            var commands = new TrayCommandModel(
+                host.Controller,
+                dependencies.ConfigStore,
+                new CancelingMappingDialog(),
+                dependencies.ConfigStore.Current);
+            var tray = new TrayApplicationContext(
+                commands,
+                host.Controller,
+                dependencies.Notifier,
+                dependencies.Logger,
+                new NoOpLogLauncher(),
+                "controller.log",
+                host);
+            host.AttachTrayForTesting(tray);
+
+            tray.StartAsync().GetAwaiter().GetResult();
+
+            Assert.True(dependencies.Lighting.BlackoutCount >= 1);
+            Assert.Null(commands.Config.Channels);
+            Assert.Empty(dependencies.Lighting.AppliedMappings);
+            host.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        });
+    }
+
+    [Fact]
+    public async Task First_run_mapping_cancel_still_starts_unconfigured_monitoring()
+    {
+        await RunOnStaThreadAsync(() =>
+        {
+            SynchronizationContext.SetSynchronizationContext(
+                new WindowsFormsSynchronizationContext());
+            var dependencies = TestDependencies.AllFake();
+            dependencies.ConfigStore.SaveAsync(
+                dependencies.ConfigStore.Current with { Channels = null },
+                CancellationToken.None).GetAwaiter().GetResult();
+            var host = AppHost.CreateForTesting(dependencies);
+            var commands = new TrayCommandModel(
+                host.Controller,
+                dependencies.ConfigStore,
+                new CancelingMappingDialog(),
+                dependencies.ConfigStore.Current);
+            var tray = new TrayApplicationContext(
+                commands,
+                host.Controller,
+                dependencies.Notifier,
+                dependencies.Logger,
+                new NoOpLogLauncher(),
+                "controller.log",
+                host);
+            host.AttachTrayForTesting(tray);
+
+            tray.StartAsync().GetAwaiter().GetResult();
+
+            Assert.True(dependencies.Telemetry.ReadCount >= 1);
+            Assert.Null(commands.Config.Channels);
+            Assert.Equal(0, dependencies.Lighting.ApplyCount);
+            Assert.Equal(0, dependencies.Lighting.BlackoutCount);
+            host.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        });
+    }
+
     private sealed record TestDependencies(
         InMemoryConfigStore ConfigStore,
         FixedTelemetrySource Telemetry,
@@ -329,6 +406,10 @@ public sealed class AppHostTests
 
         public int ApplyCount { get; private set; }
 
+        public int BlackoutCount { get; private set; }
+
+        public List<ChannelMapping> AppliedMappings { get; } = [];
+
         public LightingFrame? LastFrame { get; private set; }
 
         public int ReleaseCount { get; private set; }
@@ -357,11 +438,20 @@ public sealed class AppHostTests
             Assert.True(_acquired);
             ApplyCount++;
             LastFrame = frame;
+            AppliedMappings.Add(mapping);
             return ValueTask.CompletedTask;
         }
 
         public ValueTask IdentifyAsync(CancellationToken cancellationToken) =>
             ValueTask.CompletedTask;
+
+        public ValueTask BlackoutAsync(CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Assert.True(_acquired);
+            BlackoutCount++;
+            return ValueTask.CompletedTask;
+        }
 
         public ValueTask ReleaseAsync(CancellationToken cancellationToken)
         {
