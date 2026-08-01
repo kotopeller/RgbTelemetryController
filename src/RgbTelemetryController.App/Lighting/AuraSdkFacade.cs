@@ -25,6 +25,7 @@ internal sealed class AuraSdkFacade : IAuraSdkFacade
     private const string ProgId = "aura.sdk.1";
 
     private readonly Dictionary<string, object> _devicesByName = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _duplicateDeviceNames = new(StringComparer.Ordinal);
     private readonly List<object> _ownedDevices = [];
     private readonly Func<object> _sdkFactory;
     private readonly Action<object> _finalRelease;
@@ -104,11 +105,13 @@ internal sealed class AuraSdkFacade : IAuraSdkFacade
                     var lightCount = ReadUsableLightCount(device);
                     result.Add(new LightingDevice(name, lightCount));
 
-                    if (!_devicesByName.ContainsKey(name))
+                    _ownedDevices.Add(device);
+                    retained = true;
+                    if (!_duplicateDeviceNames.Contains(name)
+                        && !_devicesByName.TryAdd(name, device))
                     {
-                        _devicesByName.Add(name, device);
-                        _ownedDevices.Add(device);
-                        retained = true;
+                        _devicesByName.Remove(name);
+                        _duplicateDeviceNames.Add(name);
                     }
                 }
                 finally
@@ -334,6 +337,7 @@ internal sealed class AuraSdkFacade : IAuraSdkFacade
     private Exception? ReleaseEnumeratedDevices(Exception? firstFailure = null)
     {
         _devicesByName.Clear();
+        _duplicateDeviceNames.Clear();
         for (var index = _ownedDevices.Count - 1; index >= 0; index--)
         {
             try

@@ -104,6 +104,67 @@ public sealed class AuraLightingBackendTests
     }
 
     [Fact]
+    public async Task Concrete_facade_blackout_reaches_every_duplicate_named_device_instance()
+    {
+        var worker = new AuraStaWorker();
+        var first = new FakeComDevice("Duplicate Aura Device", 2);
+        var second = new FakeComDevice("Duplicate Aura Device", 3);
+        foreach (var light in first.Lights.Items.Concat(second.Lights.Items))
+        {
+            light.Red = 10;
+            light.Green = 20;
+            light.Blue = 30;
+        }
+
+        var collection = new FakeComDeviceCollection([first, second]);
+        var releaseAttempts = new List<object>();
+        var facade = new AuraSdkFacade(
+            () => new FakeComSdk(collection),
+            releaseAttempts.Add);
+
+        try
+        {
+            await worker.InvokeAsync(facade.Acquire, CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+            _ = await worker.InvokeAsync(facade.Enumerate, CancellationToken.None)
+                .AsTask().WaitAsync(TestTimeout);
+
+            Assert.Equal([0, 1], collection.RequestedIndices);
+            Assert.DoesNotContain(collection.Count, collection.RequestedIndices);
+            Assert.DoesNotContain(first, releaseAttempts);
+            Assert.DoesNotContain(second, releaseAttempts);
+            first.Lights.RequestedIndices.Clear();
+            second.Lights.RequestedIndices.Clear();
+
+            await worker.InvokeAsync(
+                () => facade.ApplyAll(RgbColor.Black),
+                CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+
+            Assert.Equal([0, 1], first.Lights.RequestedIndices);
+            Assert.Equal([0, 1, 2], second.Lights.RequestedIndices);
+            Assert.DoesNotContain(first.Lights.Count, first.Lights.RequestedIndices);
+            Assert.DoesNotContain(second.Lights.Count, second.Lights.RequestedIndices);
+            Assert.Equal(1, first.ApplyCount);
+            Assert.Equal(1, second.ApplyCount);
+            Assert.All(
+                first.Lights.Items.Concat(second.Lights.Items),
+                light => Assert.Equal(RgbColor.Black, new RgbColor(light.Red, light.Green, light.Blue)));
+            await Assert.ThrowsAsync<InvalidOperationException>(
+                () => worker.InvokeAsync(
+                    () => facade.Apply("Duplicate Aura Device", RgbColor.Red),
+                    CancellationToken.None).AsTask()).WaitAsync(TestTimeout);
+
+            await worker.InvokeAsync(facade.Release, CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+            Assert.Contains(first, releaseAttempts);
+            Assert.Contains(second, releaseAttempts);
+        }
+        finally
+        {
+            await worker.InvokeAsync(facade.Dispose, CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+            await worker.DisposeAsync().AsTask().WaitAsync(TestTimeout);
+        }
+    }
+
+    [Fact]
     public async Task Enumerate_rejects_a_renamed_required_device_instead_of_guessing()
     {
         var fake = new FakeAuraSdkFacade(

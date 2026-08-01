@@ -37,7 +37,7 @@ public sealed class ControllerLoop
     private readonly IRuntimeNotifier _notifier;
     private readonly ISanitizedAppLogger _logger;
     private readonly TimeProvider _timeProvider;
-    private readonly IControllerConfigStore? _configStore;
+    private readonly IControllerConfigStore _configStore;
     private readonly MetricTracker _cpuPackageTracker;
     private readonly MetricTracker _gpuCoreTracker;
     private readonly MetricTracker _cpuLoadTracker;
@@ -64,7 +64,7 @@ public sealed class ControllerLoop
         IRuntimeNotifier notifier,
         ISanitizedAppLogger logger,
         TimeProvider timeProvider,
-        IControllerConfigStore? configStore = null)
+        IControllerConfigStore configStore)
     {
         _conflictDetector = conflictDetector ?? throw new ArgumentNullException(nameof(conflictDetector));
         _telemetrySource = telemetrySource ?? throw new ArgumentNullException(nameof(telemetrySource));
@@ -74,7 +74,7 @@ public sealed class ControllerLoop
         _notifier = notifier ?? throw new ArgumentNullException(nameof(notifier));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
-        _configStore = configStore;
+        _configStore = configStore ?? throw new ArgumentNullException(nameof(configStore));
 
         _config.Validate();
         _criticalTemperatureC = _config.TemperatureGradient[^1].Value;
@@ -114,7 +114,9 @@ public sealed class ControllerLoop
         await _iterationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            SetConfig(_config with { LastMode = mode });
+            var updated = _config with { LastMode = mode };
+            await PersistConfigAsync(updated, cancellationToken).ConfigureAwait(false);
+            SetConfig(updated);
             UpdateState(state => state with { Mode = mode });
         }
         finally
@@ -198,26 +200,34 @@ public sealed class ControllerLoop
                 await _iterationGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
                 try
                 {
-                    identificationSucceeded = dialogCompleted
+                    var canInstallMapping = dialogCompleted
                         && !canceledForConflict
                         && !conflictCancellation.IsCancellationRequested
                         && _activeConflict is null
                         && mapping is not null;
-                    if (identificationSucceeded)
+                    try
                     {
-                        SetConfig(_config with { Channels = mapping });
-                        _auraMismatchNotified = false;
+                        if (canInstallMapping)
+                        {
+                            var updated = _config with { Channels = mapping };
+                            await PersistConfigAsync(updated, cancellationToken).ConfigureAwait(false);
+                            SetConfig(updated);
+                            _auraMismatchNotified = false;
+                            identificationSucceeded = true;
+                        }
                     }
-
-                    if (ReferenceEquals(_activeIdentificationCancellation, conflictCancellation))
+                    finally
                     {
-                        _activeIdentificationCancellation = null;
-                        _identificationActive = false;
-                    }
+                        if (ReferenceEquals(_activeIdentificationCancellation, conflictCancellation))
+                        {
+                            _activeIdentificationCancellation = null;
+                            _identificationActive = false;
+                        }
 
-                    if (lightingReady)
-                    {
-                        await RestoreAfterIdentificationAsync().ConfigureAwait(false);
+                        if (lightingReady)
+                        {
+                            await RestoreAfterIdentificationAsync().ConfigureAwait(false);
+                        }
                     }
                 }
                 finally
@@ -532,16 +542,13 @@ public sealed class ControllerLoop
 
         var invalidated = _config with { Channels = null };
         SetConfig(invalidated);
-        if (_configStore is not null)
+        try
         {
-            try
-            {
-                await _configStore.SaveAsync(invalidated, CancellationToken.None).ConfigureAwait(false);
-            }
-            catch (Exception saveException)
-            {
-                LogError("mapping-invalidation-save", saveException);
-            }
+            await PersistConfigAsync(invalidated, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception saveException)
+        {
+            LogError("mapping-invalidation-save", saveException);
         }
 
         if (_auraMismatchNotified)
@@ -557,6 +564,9 @@ public sealed class ControllerLoop
             + $"Current devices: {FormatDeviceNames(exception.CurrentDeviceNames)}. "
             + "Run Identify ARGB channels after checking the Aura devices.");
     }
+
+    private Task PersistConfigAsync(ControllerConfig config, CancellationToken cancellationToken) =>
+        _configStore.SaveAsync(config, cancellationToken);
 
     private async ValueTask ReleaseLightingAsync(CancellationToken cancellationToken)
     {

@@ -104,7 +104,6 @@ public sealed class AppHost : IAsyncDisposable
             host = Create(dependencies, config);
             var commands = new TrayCommandModel(
                 host.Controller,
-                configStore,
                 new ChannelMappingDialogService(),
                 config);
             var tray = new TrayApplicationContext(

@@ -103,7 +103,6 @@ public sealed class AppHostTests
             var host = AppHost.CreateForTesting(dependencies);
             var commands = new TrayCommandModel(
                 host.Controller,
-                dependencies.ConfigStore,
                 new CancelingMappingDialog(),
                 dependencies.ConfigStore.Current);
             var tray = new TrayApplicationContext(
@@ -144,7 +143,6 @@ public sealed class AppHostTests
             var host = AppHost.CreateForTesting(dependencies);
             var commands = new TrayCommandModel(
                 host.Controller,
-                dependencies.ConfigStore,
                 new CancelingMappingDialog(),
                 dependencies.ConfigStore.Current);
             var tray = new TrayApplicationContext(
@@ -180,7 +178,6 @@ public sealed class AppHostTests
             var host = AppHost.CreateForTesting(dependencies);
             var commands = new TrayCommandModel(
                 host.Controller,
-                dependencies.ConfigStore,
                 new CancelingMappingDialog(),
                 dependencies.ConfigStore.Current);
             var tray = new TrayApplicationContext(
