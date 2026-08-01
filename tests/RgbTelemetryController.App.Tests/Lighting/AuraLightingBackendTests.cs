@@ -24,7 +24,7 @@ public sealed class AuraLightingBackendTests
     public async Task Apply_maps_each_frame_zone_to_the_configured_device()
     {
         var fake = new FakeAuraSdkFacade(ExpectedDevices);
-        await using var backend = new AuraLightingBackend(() => fake);
+        var backend = new AuraLightingBackend(() => fake);
         var frame = new LightingFrame(
             new RgbColor(1, 2, 3),
             new RgbColor(4, 5, 6),
@@ -36,32 +36,46 @@ public sealed class AuraLightingBackendTests
             ArgbChannel.Strip1,
             ArgbChannel.Strip3);
 
-        await backend.AcquireAsync(CancellationToken.None).AsTask().WaitAsync(TestTimeout);
-        await backend.EnumerateAsync(CancellationToken.None).AsTask().WaitAsync(TestTimeout);
-        await backend.ApplyAsync(frame, mapping, CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+        try
+        {
+            await backend.AcquireAsync(CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+            await backend.EnumerateAsync(CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+            await backend.ApplyAsync(frame, mapping, CancellationToken.None).AsTask().WaitAsync(TestTimeout);
 
-        Assert.Equal(new RgbColor(10, 11, 12), fake.SingleColorOf("Vga 1"));
-        Assert.Equal(new RgbColor(13, 14, 15), fake.SingleColorOf("Mainboard_Master"));
-        Assert.Equal(new RgbColor(4, 5, 6), fake.SingleColorOf("AddressableStrip 1"));
-        Assert.Equal(new RgbColor(1, 2, 3), fake.SingleColorOf("AddressableStrip 2"));
-        Assert.Equal(new RgbColor(7, 8, 9), fake.SingleColorOf("AddressableStrip 3"));
-        Assert.Equal(5, fake.Applications.Count);
+            Assert.Equal(new RgbColor(10, 11, 12), fake.SingleColorOf("Vga 1"));
+            Assert.Equal(new RgbColor(13, 14, 15), fake.SingleColorOf("Mainboard_Master"));
+            Assert.Equal(new RgbColor(4, 5, 6), fake.SingleColorOf("AddressableStrip 1"));
+            Assert.Equal(new RgbColor(1, 2, 3), fake.SingleColorOf("AddressableStrip 2"));
+            Assert.Equal(new RgbColor(7, 8, 9), fake.SingleColorOf("AddressableStrip 3"));
+            Assert.Equal(5, fake.Applications.Count);
+        }
+        finally
+        {
+            await backend.DisposeAsync().AsTask().WaitAsync(TestTimeout);
+        }
     }
 
     [Fact]
     public async Task Identify_assigns_fixed_colors_to_the_three_argb_channels()
     {
         var fake = new FakeAuraSdkFacade(ExpectedDevices);
-        await using var backend = new AuraLightingBackend(() => fake);
+        var backend = new AuraLightingBackend(() => fake);
 
-        await backend.AcquireAsync(CancellationToken.None).AsTask().WaitAsync(TestTimeout);
-        await backend.EnumerateAsync(CancellationToken.None).AsTask().WaitAsync(TestTimeout);
-        await backend.IdentifyAsync(CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+        try
+        {
+            await backend.AcquireAsync(CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+            await backend.EnumerateAsync(CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+            await backend.IdentifyAsync(CancellationToken.None).AsTask().WaitAsync(TestTimeout);
 
-        Assert.Equal(RgbColor.Red, fake.SingleColorOf("AddressableStrip 1"));
-        Assert.Equal(RgbColor.Green, fake.SingleColorOf("AddressableStrip 2"));
-        Assert.Equal(RgbColor.Blue, fake.SingleColorOf("AddressableStrip 3"));
-        Assert.Equal(3, fake.Applications.Count);
+            Assert.Equal(RgbColor.Red, fake.SingleColorOf("AddressableStrip 1"));
+            Assert.Equal(RgbColor.Green, fake.SingleColorOf("AddressableStrip 2"));
+            Assert.Equal(RgbColor.Blue, fake.SingleColorOf("AddressableStrip 3"));
+            Assert.Equal(3, fake.Applications.Count);
+        }
+        finally
+        {
+            await backend.DisposeAsync().AsTask().WaitAsync(TestTimeout);
+        }
     }
 
     [Fact]
@@ -72,13 +86,20 @@ public sealed class AuraLightingBackendTests
             .. ExpectedDevices[..^1],
             new LightingDevice("AddressableStrip Renamed", 120)
         ]);
-        await using var backend = new AuraLightingBackend(() => fake);
+        var backend = new AuraLightingBackend(() => fake);
 
-        await backend.AcquireAsync(CancellationToken.None).AsTask().WaitAsync(TestTimeout);
-        var exception = await Assert.ThrowsAsync<AuraDeviceMismatchException>(
-            () => backend.EnumerateAsync(CancellationToken.None).AsTask()).WaitAsync(TestTimeout);
+        try
+        {
+            await backend.AcquireAsync(CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+            var exception = await Assert.ThrowsAsync<AuraDeviceMismatchException>(
+                () => backend.EnumerateAsync(CancellationToken.None).AsTask()).WaitAsync(TestTimeout);
 
-        Assert.Equal(["AddressableStrip 3"], exception.DeviceNames);
+            Assert.Equal(["AddressableStrip 3"], exception.DeviceNames);
+        }
+        finally
+        {
+            await backend.DisposeAsync().AsTask().WaitAsync(TestTimeout);
+        }
     }
 
     [Fact]
@@ -86,13 +107,20 @@ public sealed class AuraLightingBackendTests
     {
         var fake = new FakeAuraSdkFacade(
             ExpectedDevices.Select(device => device.Name == "Vga 1" ? device with { LightCount = 0 } : device));
-        await using var backend = new AuraLightingBackend(() => fake);
+        var backend = new AuraLightingBackend(() => fake);
 
-        await backend.AcquireAsync(CancellationToken.None).AsTask().WaitAsync(TestTimeout);
-        var exception = await Assert.ThrowsAsync<AuraDeviceMismatchException>(
-            () => backend.EnumerateAsync(CancellationToken.None).AsTask()).WaitAsync(TestTimeout);
+        try
+        {
+            await backend.AcquireAsync(CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+            var exception = await Assert.ThrowsAsync<AuraDeviceMismatchException>(
+                () => backend.EnumerateAsync(CancellationToken.None).AsTask()).WaitAsync(TestTimeout);
 
-        Assert.Equal(["Vga 1"], exception.DeviceNames);
+            Assert.Equal(["Vga 1"], exception.DeviceNames);
+        }
+        finally
+        {
+            await backend.DisposeAsync().AsTask().WaitAsync(TestTimeout);
+        }
     }
 
     [Fact]
@@ -241,35 +269,49 @@ public sealed class AuraLightingBackendTests
     [Fact]
     public async Task Worker_settles_throwing_work_and_continues_processing()
     {
-        await using var worker = new AuraStaWorker();
+        var worker = new AuraStaWorker();
 
-        var failed = worker.InvokeAsync<int>(
-            () => throw new InvalidOperationException("work failed"),
-            CancellationToken.None).AsTask();
-        var following = worker.InvokeAsync(() => 42, CancellationToken.None).AsTask();
+        try
+        {
+            var failed = worker.InvokeAsync<int>(
+                () => throw new InvalidOperationException("work failed"),
+                CancellationToken.None).AsTask();
+            var following = worker.InvokeAsync(() => 42, CancellationToken.None).AsTask();
 
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => failed).WaitAsync(TestTimeout);
-        Assert.Equal("work failed", exception.Message);
-        Assert.Equal(42, await following.WaitAsync(TestTimeout));
+            var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => failed).WaitAsync(TestTimeout);
+            Assert.Equal("work failed", exception.Message);
+            Assert.Equal(42, await following.WaitAsync(TestTimeout));
+        }
+        finally
+        {
+            await worker.DisposeAsync().AsTask().WaitAsync(TestTimeout);
+        }
     }
 
     [Fact]
     public async Task Worker_self_disposal_completes_only_after_its_thread_stops()
     {
-        await using var worker = new AuraStaWorker();
+        var worker = new AuraStaWorker();
         Task? selfDisposal = null;
         var completedInsideWorker = true;
 
-        await worker.InvokeAsync(
-            () =>
-            {
-                selfDisposal = worker.DisposeAsync().AsTask();
-                completedInsideWorker = selfDisposal.IsCompleted;
-            },
-            CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+        try
+        {
+            await worker.InvokeAsync(
+                () =>
+                {
+                    selfDisposal = worker.DisposeAsync().AsTask();
+                    completedInsideWorker = selfDisposal.IsCompleted;
+                },
+                CancellationToken.None).AsTask().WaitAsync(TestTimeout);
 
-        Assert.False(completedInsideWorker);
-        await Assert.IsAssignableFrom<Task>(selfDisposal).WaitAsync(TestTimeout);
+            Assert.False(completedInsideWorker);
+            await Assert.IsAssignableFrom<Task>(selfDisposal).WaitAsync(TestTimeout);
+        }
+        finally
+        {
+            await worker.DisposeAsync().AsTask().WaitAsync(TestTimeout);
+        }
     }
 
     [Fact]
@@ -375,7 +417,7 @@ public sealed class AuraLightingBackendTests
     [Fact]
     public async Task Facade_release_attempts_all_cleanup_and_preserves_the_first_failure()
     {
-        await using var worker = new AuraStaWorker();
+        var worker = new AuraStaWorker();
         var devices = ExpectedDevices.Select(device => new FakeComDevice(device.Name, device.LightCount)).ToArray();
         var collection = new FakeComDeviceCollection(devices);
         var sdk = new FakeComSdk(collection)
@@ -399,21 +441,29 @@ public sealed class AuraLightingBackendTests
                     throw new InvalidOperationException("sdk release failed");
                 }
             });
-        await worker.InvokeAsync(facade.Acquire, CancellationToken.None).AsTask().WaitAsync(TestTimeout);
-        _ = await worker.InvokeAsync(facade.Enumerate, CancellationToken.None).AsTask().WaitAsync(TestTimeout);
-        releaseAttempts.Clear();
 
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
-            () => worker.InvokeAsync(facade.Release, CancellationToken.None).AsTask()).WaitAsync(TestTimeout);
+        try
+        {
+            await worker.InvokeAsync(facade.Acquire, CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+            _ = await worker.InvokeAsync(facade.Enumerate, CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+            releaseAttempts.Clear();
 
-        Assert.Equal("child release failed", exception.Message);
-        Assert.Equal(1, sdk.ReleaseControlCount);
-        Assert.All(devices, device => Assert.Contains(device, releaseAttempts));
-        Assert.Contains(collection, releaseAttempts);
-        Assert.Contains(sdk, releaseAttempts);
-        await worker.InvokeAsync(facade.Release, CancellationToken.None).AsTask().WaitAsync(TestTimeout);
-        await worker.InvokeAsync(facade.Dispose, CancellationToken.None).AsTask().WaitAsync(TestTimeout);
-        Assert.Equal(1, sdk.ReleaseControlCount);
+            var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => worker.InvokeAsync(facade.Release, CancellationToken.None).AsTask()).WaitAsync(TestTimeout);
+
+            Assert.Equal("child release failed", exception.Message);
+            Assert.Equal(1, sdk.ReleaseControlCount);
+            Assert.All(devices, device => Assert.Contains(device, releaseAttempts));
+            Assert.Contains(collection, releaseAttempts);
+            Assert.Contains(sdk, releaseAttempts);
+            await worker.InvokeAsync(facade.Release, CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+            await worker.InvokeAsync(facade.Dispose, CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+            Assert.Equal(1, sdk.ReleaseControlCount);
+        }
+        finally
+        {
+            await worker.DisposeAsync().AsTask().WaitAsync(TestTimeout);
+        }
     }
 
     private static void WaitOrThrow(ManualResetEventSlim signal, string signalName)
