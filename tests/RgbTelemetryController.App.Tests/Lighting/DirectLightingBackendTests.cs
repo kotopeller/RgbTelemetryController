@@ -65,9 +65,24 @@ public sealed class DirectLightingBackendTests
             new RgbColor(11, 12, 13), RgbColor.Black, RgbColor.Black, RgbColor.Black, RgbColor.Black);
         await backend.ApplyAsync(frame, Mapping, CancellationToken.None);
 
-        // Mapping.Front is Strip3, so the third header block.
-        var expectedBase = 0x8000 + (3 * 120 * 3);
-        Assert.Contains(bus.Writes, write => write.Register == 0x01 && write.Value == (byte)(expectedBase & 0xFF));
+        var registers = ReconstructRegisters(bus.Writes);
+
+        // Mapping.Front is Strip3, so the front colour must land at exactly the third header block.
+        var frontBase = HeaderBase(ArgbChannel.Strip3);
+        Assert.Equal(11, registers[frontBase]);
+        Assert.Equal(12, registers[(ushort)(frontBase + 1)]);
+        Assert.Equal(13, registers[(ushort)(frontBase + 2)]);
+
+        // The other two headers (WaterBlock=Strip2, Internal=Strip1) stayed black, so a swap
+        // that put the front colour on either of them would be caught here.
+        Assert.Equal(0, registers[HeaderBase(ArgbChannel.Strip1)]);
+        Assert.Equal(0, registers[HeaderBase(ArgbChannel.Strip2)]);
+
+        // Guards against overlapping header blocks: three distinct bases, 360 registers apart.
+        ushort[] bases = [HeaderBase(ArgbChannel.Strip1), HeaderBase(ArgbChannel.Strip2), HeaderBase(ArgbChannel.Strip3)];
+        Assert.Equal(bases.Length, bases.Distinct().Count());
+        Assert.Equal(360, bases[1] - bases[0]);
+        Assert.Equal(360, bases[2] - bases[1]);
     }
 
     [Fact]
@@ -80,11 +95,53 @@ public sealed class DirectLightingBackendTests
 
         await backend.IdentifyAsync(CancellationToken.None);
 
-        var data = bus.Writes.Where(write => write.Register == 0x03).Select(write => write.Value).ToArray();
-        Assert.Equal<byte[]>([255, 0, 0], data[..3]);
-        Assert.Equal<byte[]>([0, 255, 0], data[(120 * 3)..((120 * 3) + 3)]);
-        Assert.Equal<byte[]>([0, 0, 255], data[(240 * 3)..((240 * 3) + 3)]);
+        var registers = ReconstructRegisters(bus.Writes);
+
+        var strip1 = HeaderBase(ArgbChannel.Strip1);
+        Assert.Equal(255, registers[strip1]);
+        Assert.Equal(0, registers[(ushort)(strip1 + 1)]);
+        Assert.Equal(0, registers[(ushort)(strip1 + 2)]);
+
+        var strip2 = HeaderBase(ArgbChannel.Strip2);
+        Assert.Equal(0, registers[strip2]);
+        Assert.Equal(255, registers[(ushort)(strip2 + 1)]);
+        Assert.Equal(0, registers[(ushort)(strip2 + 2)]);
+
+        var strip3 = HeaderBase(ArgbChannel.Strip3);
+        Assert.Equal(0, registers[strip3]);
+        Assert.Equal(0, registers[(ushort)(strip3 + 1)]);
+        Assert.Equal(255, registers[(ushort)(strip3 + 2)]);
     }
+
+    // Reconstructs the 16-bit register address each data write (port 0x03) targeted, from the
+    // interleaved register-select writes (port 0x00 = high byte, port 0x01 = low byte) that
+    // precede every data byte. Later writes to the same register overwrite earlier ones.
+    private static Dictionary<ushort, byte> ReconstructRegisters(IEnumerable<(byte Address, byte Register, byte Value)> writes)
+    {
+        var registers = new Dictionary<ushort, byte>();
+        byte high = 0;
+        byte low = 0;
+        foreach (var write in writes)
+        {
+            switch (write.Register)
+            {
+                case 0x00:
+                    high = write.Value;
+                    break;
+                case 0x01:
+                    low = write.Value;
+                    break;
+                case 0x03:
+                    registers[(ushort)((high << 8) | low)] = write.Value;
+                    break;
+            }
+        }
+
+        return registers;
+    }
+
+    private static ushort HeaderBase(ArgbChannel channel) =>
+        (ushort)(EneRegisters.Colors + ((int)channel * 120 * 3));
 
     [Fact]
     public async Task Enumerate_reports_the_mainboard_and_three_headers()
