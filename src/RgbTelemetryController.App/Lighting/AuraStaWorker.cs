@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Runtime.ExceptionServices;
 
 namespace RgbTelemetryController.App.Lighting;
 
@@ -9,6 +10,7 @@ internal sealed class AuraStaWorker : IAsyncDisposable
     private readonly TaskCompletionSource _stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Thread _thread;
     private bool _accepting = true;
+    private Task? _stopTask;
 
     public AuraStaWorker()
     {
@@ -56,24 +58,52 @@ internal sealed class AuraStaWorker : IAsyncDisposable
         return new ValueTask<T>(workItem.Task);
     }
 
-    public ValueTask DisposeAsync()
+    public ValueTask StopAsync(Action finalAction)
     {
+        ArgumentNullException.ThrowIfNull(finalAction);
+
         lock (_lifecycleGate)
         {
-            if (_accepting)
+            if (_stopTask is null)
             {
                 _accepting = false;
+                var finalWorkItem = new WorkItem<bool>(
+                    () =>
+                    {
+                        finalAction();
+                        return true;
+                    },
+                    CancellationToken.None);
+                _queue.Add(finalWorkItem);
                 _queue.CompleteAdding();
+                _stopTask = CompleteStopAsync(finalWorkItem.Task);
             }
-        }
 
-        if (Environment.CurrentManagedThreadId == _thread.ManagedThreadId)
+            return new ValueTask(_stopTask);
+        }
+    }
+
+    public ValueTask DisposeAsync() => StopAsync(static () => { });
+
+    private async Task CompleteStopAsync(Task finalWorkTask)
+    {
+        Exception? failure = null;
+        try
         {
-            return ValueTask.CompletedTask;
+            await finalWorkTask.ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            failure = exception;
         }
 
+        await _stopped.Task.ConfigureAwait(false);
         _thread.Join();
-        return new ValueTask(_stopped.Task);
+
+        if (failure is not null)
+        {
+            ExceptionDispatchInfo.Capture(failure).Throw();
+        }
     }
 
     private void Run()

@@ -160,7 +160,173 @@ public sealed class AuraLightingBackendTests
         await worker.DisposeAsync();
     }
 
-    private sealed class FakeAuraSdkFacade(IEnumerable<LightingDevice> devices) : IAuraSdkFacade
+    [Fact]
+    public async Task Worker_terminal_cleanup_drains_accepted_work_and_closes_admission_atomically()
+    {
+        await using var worker = new AuraStaWorker();
+        using var workStarted = new ManualResetEventSlim();
+        using var releaseWork = new ManualResetEventSlim();
+        var order = new ConcurrentQueue<string>();
+
+        var first = worker.InvokeAsync(
+            () =>
+            {
+                order.Enqueue("first-started");
+                workStarted.Set();
+                releaseWork.Wait();
+                order.Enqueue("first-finished");
+            },
+            CancellationToken.None).AsTask();
+        Assert.True(workStarted.Wait(TimeSpan.FromSeconds(5)));
+        var second = worker.InvokeAsync(() => order.Enqueue("second"), CancellationToken.None).AsTask();
+
+        var stopped = worker.StopAsync(() => order.Enqueue("cleanup")).AsTask();
+        var rejected = worker.InvokeAsync(() => order.Enqueue("late"), CancellationToken.None).AsTask();
+        releaseWork.Set();
+
+        await first;
+        await second;
+        await stopped;
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => rejected);
+        await worker.StopAsync(() => order.Enqueue("duplicate-cleanup"));
+        Assert.Equal(["first-started", "first-finished", "second", "cleanup"], order);
+    }
+
+    [Fact]
+    public async Task Worker_cancels_queued_work_without_running_it_and_still_stops()
+    {
+        await using var worker = new AuraStaWorker();
+        using var workStarted = new ManualResetEventSlim();
+        using var releaseWork = new ManualResetEventSlim();
+        using var cancellation = new CancellationTokenSource();
+        var queuedWorkRan = false;
+
+        var first = worker.InvokeAsync(
+            () =>
+            {
+                workStarted.Set();
+                releaseWork.Wait();
+            },
+            CancellationToken.None).AsTask();
+        Assert.True(workStarted.Wait(TimeSpan.FromSeconds(5)));
+        var canceled = worker.InvokeAsync(() => queuedWorkRan = true, cancellation.Token).AsTask();
+        cancellation.Cancel();
+        var stopped = worker.DisposeAsync().AsTask();
+        releaseWork.Set();
+
+        await first;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceled);
+        await stopped;
+        Assert.False(queuedWorkRan);
+    }
+
+    [Fact]
+    public async Task Worker_settles_throwing_work_and_continues_processing()
+    {
+        await using var worker = new AuraStaWorker();
+
+        var failed = worker.InvokeAsync<int>(
+            () => throw new InvalidOperationException("work failed"),
+            CancellationToken.None).AsTask();
+        var following = worker.InvokeAsync(() => 42, CancellationToken.None).AsTask();
+
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => failed);
+        Assert.Equal("work failed", exception.Message);
+        Assert.Equal(42, await following);
+    }
+
+    [Fact]
+    public async Task Worker_self_disposal_completes_only_after_its_thread_stops()
+    {
+        await using var worker = new AuraStaWorker();
+        Task? selfDisposal = null;
+        var completedInsideWorker = true;
+
+        await worker.InvokeAsync(
+            () =>
+            {
+                selfDisposal = worker.DisposeAsync().AsTask();
+                completedInsideWorker = selfDisposal.IsCompleted;
+            },
+            CancellationToken.None);
+
+        Assert.False(completedInsideWorker);
+        await Assert.IsAssignableFrom<Task>(selfDisposal);
+    }
+
+    [Fact]
+    public async Task Backend_dispose_closes_admission_while_an_accepted_acquire_drains()
+    {
+        using var acquireStarted = new ManualResetEventSlim();
+        using var releaseAcquire = new ManualResetEventSlim();
+        var fake = new FakeAuraSdkFacade(
+            ExpectedDevices,
+            () =>
+            {
+                acquireStarted.Set();
+                releaseAcquire.Wait();
+            });
+        var backend = new AuraLightingBackend(() => fake);
+
+        var acceptedAcquire = backend.AcquireAsync(CancellationToken.None).AsTask();
+        Assert.True(acquireStarted.Wait(TimeSpan.FromSeconds(5)));
+        var disposal = backend.DisposeAsync().AsTask();
+        var rejectedAcquire = backend.AcquireAsync(CancellationToken.None).AsTask();
+        releaseAcquire.Set();
+
+        await acceptedAcquire;
+        await disposal;
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => rejectedAcquire);
+        Assert.Equal(["Acquire", "Release", "Dispose"], fake.Lifecycle);
+    }
+
+    [Fact]
+    public async Task Facade_release_attempts_all_cleanup_and_preserves_the_first_failure()
+    {
+        await using var worker = new AuraStaWorker();
+        var devices = ExpectedDevices.Select(device => new FakeComDevice(device.Name, device.LightCount)).ToArray();
+        var collection = new FakeComDeviceCollection(devices);
+        var sdk = new FakeComSdk(collection)
+        {
+            ReleaseControlException = new InvalidOperationException("release control failed")
+        };
+        var firstFailingChild = devices[^1];
+        var releaseAttempts = new List<object>();
+        var facade = new AuraSdkFacade(
+            () => sdk,
+            value =>
+            {
+                releaseAttempts.Add(value);
+                if (ReferenceEquals(value, firstFailingChild))
+                {
+                    throw new InvalidOperationException("child release failed");
+                }
+
+                if (ReferenceEquals(value, sdk))
+                {
+                    throw new InvalidOperationException("sdk release failed");
+                }
+            });
+        await worker.InvokeAsync(facade.Acquire, CancellationToken.None);
+        _ = await worker.InvokeAsync(facade.Enumerate, CancellationToken.None);
+        releaseAttempts.Clear();
+
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => worker.InvokeAsync(facade.Release, CancellationToken.None).AsTask());
+
+        Assert.Equal("child release failed", exception.Message);
+        Assert.Equal(1, sdk.ReleaseControlCount);
+        Assert.All(devices, device => Assert.Contains(device, releaseAttempts));
+        Assert.Contains(collection, releaseAttempts);
+        Assert.Contains(sdk, releaseAttempts);
+        await worker.InvokeAsync(facade.Release, CancellationToken.None);
+        await worker.InvokeAsync(facade.Dispose, CancellationToken.None);
+        Assert.Equal(1, sdk.ReleaseControlCount);
+    }
+
+    private sealed class FakeAuraSdkFacade(
+        IEnumerable<LightingDevice> devices,
+        Action? acquireAction = null) : IAuraSdkFacade
     {
         private readonly IReadOnlyList<LightingDevice> _devices = devices.ToArray();
 
@@ -181,6 +347,7 @@ public sealed class AuraLightingBackendTests
             ObserveThread();
             AcquireCount++;
             Lifecycle.Add("Acquire");
+            acquireAction?.Invoke();
         }
 
         public IReadOnlyList<LightingDevice> Enumerate()
@@ -214,5 +381,65 @@ public sealed class AuraLightingBackendTests
 
         private void ObserveThread() => ThreadObservations.Enqueue(
             (Environment.CurrentManagedThreadId, Thread.CurrentThread.GetApartmentState()));
+    }
+
+    public sealed class FakeComSdk(FakeComDeviceCollection devices)
+    {
+        public Exception? ReleaseControlException { get; init; }
+
+        public int ReleaseControlCount { get; private set; }
+
+        public void SwitchMode()
+        {
+        }
+
+        public FakeComDeviceCollection Enumerate(uint mode) => devices;
+
+        public void ReleaseControl(uint mode)
+        {
+            ReleaseControlCount++;
+            if (ReleaseControlException is not null)
+            {
+                throw ReleaseControlException;
+            }
+        }
+    }
+
+    public sealed class FakeComDeviceCollection(IReadOnlyList<FakeComDevice> devices)
+    {
+        public int Count => devices.Count;
+
+        public FakeComDevice Item(int index) => devices[index - 1];
+    }
+
+    public sealed class FakeComDevice(string name, int lightCount)
+    {
+        public string Name => name;
+
+        public FakeComLightCollection Lights { get; } = new(lightCount);
+
+        public void Apply()
+        {
+        }
+    }
+
+    public sealed class FakeComLightCollection(int lightCount)
+    {
+        private readonly FakeComLight[] _lights = Enumerable.Range(0, lightCount)
+            .Select(_ => new FakeComLight())
+            .ToArray();
+
+        public int Count => _lights.Length;
+
+        public FakeComLight Item(int index) => _lights[index - 1];
+    }
+
+    public sealed class FakeComLight
+    {
+        public byte Red { get; set; }
+
+        public byte Green { get; set; }
+
+        public byte Blue { get; set; }
     }
 }

@@ -33,12 +33,9 @@ public sealed class AuraLightingBackend : ILightingBackend
 
     private readonly Func<IAuraSdkFacade> _facadeFactory;
     private readonly AuraStaWorker _worker;
-    private readonly TaskCompletionSource _disposeCompletion =
-        new(TaskCreationOptions.RunContinuationsAsynchronously);
     private IAuraSdkFacade? _facade;
     private bool _acquired;
     private bool _devicesValidated;
-    private int _disposeStarted;
 
     public AuraLightingBackend()
         : this(static () => new AuraSdkFacade())
@@ -54,13 +51,11 @@ public sealed class AuraLightingBackend : ILightingBackend
 
     public ValueTask AcquireAsync(CancellationToken cancellationToken)
     {
-        ThrowIfDisposing();
         return _worker.InvokeAsync(AcquireCore, cancellationToken);
     }
 
     public ValueTask<IReadOnlyList<LightingDevice>> EnumerateAsync(CancellationToken cancellationToken)
     {
-        ThrowIfDisposing();
         return _worker.InvokeAsync(EnumerateCore, cancellationToken);
     }
 
@@ -71,31 +66,20 @@ public sealed class AuraLightingBackend : ILightingBackend
     {
         ArgumentNullException.ThrowIfNull(frame);
         ArgumentNullException.ThrowIfNull(mapping);
-        ThrowIfDisposing();
         return _worker.InvokeAsync(() => ApplyCore(frame, mapping), cancellationToken);
     }
 
     public ValueTask IdentifyAsync(CancellationToken cancellationToken)
     {
-        ThrowIfDisposing();
         return _worker.InvokeAsync(IdentifyCore, cancellationToken);
     }
 
     public ValueTask ReleaseAsync(CancellationToken cancellationToken)
     {
-        ThrowIfDisposing();
         return _worker.InvokeAsync(ReleaseCore, cancellationToken);
     }
 
-    public ValueTask DisposeAsync()
-    {
-        if (Interlocked.Exchange(ref _disposeStarted, 1) == 0)
-        {
-            _ = DisposeCoreAsync();
-        }
-
-        return new ValueTask(_disposeCompletion.Task);
-    }
+    public ValueTask DisposeAsync() => _worker.StopAsync(CleanupFacade);
 
     private void AcquireCore()
     {
@@ -197,37 +181,6 @@ public sealed class AuraLightingBackend : ILightingBackend
         }
     }
 
-    private async Task DisposeCoreAsync()
-    {
-        Exception? failure = null;
-        try
-        {
-            await _worker.InvokeAsync(CleanupFacade, CancellationToken.None);
-        }
-        catch (Exception exception)
-        {
-            failure = exception;
-        }
-
-        try
-        {
-            await _worker.DisposeAsync();
-        }
-        catch (Exception exception)
-        {
-            failure ??= exception;
-        }
-
-        if (failure is null)
-        {
-            _disposeCompletion.TrySetResult();
-        }
-        else
-        {
-            _disposeCompletion.TrySetException(failure);
-        }
-    }
-
     private void CleanupFacade()
     {
         if (_facade is null)
@@ -254,8 +207,4 @@ public sealed class AuraLightingBackend : ILightingBackend
 
     private static string DeviceName(ArgbChannel channel) => $"{StripPrefix}{(int)channel}";
 
-    private void ThrowIfDisposing()
-    {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposeStarted) != 0, this);
-    }
 }

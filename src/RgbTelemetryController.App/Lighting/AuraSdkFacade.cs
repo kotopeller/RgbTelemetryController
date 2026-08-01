@@ -24,10 +24,25 @@ internal sealed class AuraSdkFacade : IAuraSdkFacade
 
     private readonly Dictionary<string, object> _devicesByName = new(StringComparer.Ordinal);
     private readonly List<object> _ownedDevices = [];
+    private readonly Func<object> _sdkFactory;
+    private readonly Action<object> _finalRelease;
     private object? _sdk;
     private object? _devicesCollection;
     private int? _ownerThreadId;
     private bool _disposed;
+
+    public AuraSdkFacade()
+        : this(CreateSdk, FinalReleaseComObject)
+    {
+    }
+
+    internal AuraSdkFacade(Func<object> sdkFactory, Action<object> finalRelease)
+    {
+        ArgumentNullException.ThrowIfNull(sdkFactory);
+        ArgumentNullException.ThrowIfNull(finalRelease);
+        _sdkFactory = sdkFactory;
+        _finalRelease = finalRelease;
+    }
 
     public void Acquire()
     {
@@ -41,15 +56,21 @@ internal sealed class AuraSdkFacade : IAuraSdkFacade
         object? sdk = null;
         try
         {
-            var sdkType = Type.GetTypeFromProgID(ProgId, throwOnError: true)!;
-            sdk = Activator.CreateInstance(sdkType)
-                ?? throw new InvalidOperationException($"Could not create Aura SDK COM server '{ProgId}'.");
+            sdk = _sdkFactory();
             ((dynamic)sdk).SwitchMode();
             _sdk = sdk;
         }
         catch
         {
-            FinalRelease(sdk);
+            try
+            {
+                FinalRelease(sdk);
+            }
+            catch
+            {
+                // Preserve the acquisition failure while still attempting cleanup.
+            }
+
             throw;
         }
     }
@@ -57,7 +78,7 @@ internal sealed class AuraSdkFacade : IAuraSdkFacade
     public IReadOnlyList<LightingDevice> Enumerate()
     {
         var sdk = RequireSdk();
-        ReleaseEnumeratedDevices();
+        ThrowIfFailure(ReleaseEnumeratedDevices());
 
         try
         {
@@ -99,9 +120,9 @@ internal sealed class AuraSdkFacade : IAuraSdkFacade
 
             return result;
         }
-        catch
+        catch (Exception exception)
         {
-            ReleaseEnumeratedDevices();
+            ThrowIfFailure(ReleaseEnumeratedDevices(exception));
             throw;
         }
     }
@@ -159,27 +180,28 @@ internal sealed class AuraSdkFacade : IAuraSdkFacade
 
         BindOrVerifyThread();
         var sdk = _sdk;
-        Exception? releaseFailure = null;
+        _sdk = null;
+        var releaseFailure = ReleaseEnumeratedDevices();
 
-        ReleaseEnumeratedDevices();
         try
         {
             ((dynamic)sdk).ReleaseControl(0u);
         }
         catch (Exception exception)
         {
-            releaseFailure = exception;
-        }
-        finally
-        {
-            _sdk = null;
-            FinalRelease(sdk);
+            releaseFailure ??= exception;
         }
 
-        if (releaseFailure is not null)
+        try
         {
-            ExceptionDispatchInfo.Capture(releaseFailure).Throw();
+            FinalRelease(sdk);
         }
+        catch (Exception exception)
+        {
+            releaseFailure ??= exception;
+        }
+
+        ThrowIfFailure(releaseFailure);
     }
 
     public void Dispose()
@@ -224,7 +246,7 @@ internal sealed class AuraSdkFacade : IAuraSdkFacade
         }
     }
 
-    private static int ReadUsableLightCount(object device)
+    private int ReadUsableLightCount(object device)
     {
         object? lights = null;
         object? firstLight = null;
@@ -261,24 +283,64 @@ internal sealed class AuraSdkFacade : IAuraSdkFacade
         }
     }
 
-    private void ReleaseEnumeratedDevices()
+    private Exception? ReleaseEnumeratedDevices(Exception? firstFailure = null)
     {
         _devicesByName.Clear();
         for (var index = _ownedDevices.Count - 1; index >= 0; index--)
         {
-            FinalRelease(_ownedDevices[index]);
+            try
+            {
+                FinalRelease(_ownedDevices[index]);
+            }
+            catch (Exception exception)
+            {
+                firstFailure ??= exception;
+            }
         }
 
         _ownedDevices.Clear();
-        FinalRelease(_devicesCollection);
+        var devicesCollection = _devicesCollection;
         _devicesCollection = null;
+        try
+        {
+            FinalRelease(devicesCollection);
+        }
+        catch (Exception exception)
+        {
+            firstFailure ??= exception;
+        }
+
+        return firstFailure;
     }
 
-    private static void FinalRelease(object? value)
+    private void FinalRelease(object? value)
     {
-        if (value is not null && Marshal.IsComObject(value))
+        if (value is not null)
+        {
+            _finalRelease(value);
+        }
+    }
+
+    private static object CreateSdk()
+    {
+        var sdkType = Type.GetTypeFromProgID(ProgId, throwOnError: true)!;
+        return Activator.CreateInstance(sdkType)
+            ?? throw new InvalidOperationException($"Could not create Aura SDK COM server '{ProgId}'.");
+    }
+
+    private static void FinalReleaseComObject(object value)
+    {
+        if (Marshal.IsComObject(value))
         {
             _ = Marshal.FinalReleaseComObject(value);
+        }
+    }
+
+    private static void ThrowIfFailure(Exception? failure)
+    {
+        if (failure is not null)
+        {
+            ExceptionDispatchInfo.Capture(failure).Throw();
         }
     }
 
