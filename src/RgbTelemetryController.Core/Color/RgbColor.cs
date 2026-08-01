@@ -4,6 +4,10 @@ public readonly record struct RgbColor(byte R, byte G, byte B)
 {
     public static readonly RgbColor Black = new(0, 0, 0);
     public static readonly RgbColor DimPurple = new(64, 0, 64);
+    public static readonly RgbColor Red = new(255, 0, 0);
+    public static readonly RgbColor Green = new(0, 255, 0);
+    public static readonly RgbColor Blue = new(0, 0, 255);
+    public static readonly RgbColor Yellow = new(255, 255, 0);
 
     public static RgbColor Lerp(RgbColor from, RgbColor to, double amount)
     {
