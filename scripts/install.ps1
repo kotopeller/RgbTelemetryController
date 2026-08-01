@@ -4,24 +4,20 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$taskName = 'RgbTelemetryController'
+$InstallMarkerFileName = '.rgb-telemetry-controller-install'
+$InstallMarkerContent = 'RgbTelemetryController install marker v1'
 
 function Assert-TrustedPath {
     param(
-        [Parameter(Mandatory)]
-        [string]$Path,
-        [Parameter(Mandatory)]
-        [string]$TrustedRoot
+        [Parameter(Mandatory)] [string]$Path,
+        [Parameter(Mandatory)] [string]$TrustedRoot
     )
 
     $trustedRootPath = [IO.Path]::GetFullPath($TrustedRoot)
     $candidatePath = [IO.Path]::GetFullPath($Path)
-    $rootPrefix = if ($trustedRootPath.EndsWith([string][IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
-        $trustedRootPath
-    } else {
-        $trustedRootPath + [IO.Path]::DirectorySeparatorChar
-    }
-    if (-not $candidatePath.Equals($trustedRootPath, [StringComparison]::OrdinalIgnoreCase) -and
-        -not $candidatePath.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+    $rootPrefix = if ($trustedRootPath.EndsWith([string][IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { $trustedRootPath } else { $trustedRootPath + [IO.Path]::DirectorySeparatorChar }
+    if (-not $candidatePath.Equals($trustedRootPath, [StringComparison]::OrdinalIgnoreCase) -and -not $candidatePath.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) {
         throw "Path is outside the trusted root: $candidatePath"
     }
 
@@ -30,9 +26,7 @@ function Assert-TrustedPath {
     foreach ($component in $relativePath.Split([char[]]@([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar), [StringSplitOptions]::RemoveEmptyEntries)) {
         if (Test-Path -LiteralPath $currentPath) {
             $currentItem = Get-Item -LiteralPath $currentPath -Force
-            if (($currentItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-                throw "Reparse points are not permitted in the trusted path: $currentPath"
-            }
+            if (($currentItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "Reparse points are not permitted in the trusted path: $currentPath" }
         }
 
         $currentPath = Join-Path -Path $currentPath -ChildPath $component
@@ -40,30 +34,21 @@ function Assert-TrustedPath {
 
     if (Test-Path -LiteralPath $currentPath) {
         $currentItem = Get-Item -LiteralPath $currentPath -Force
-        if (($currentItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-            throw "Reparse points are not permitted in the trusted path: $currentPath"
-        }
+        if (($currentItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "Reparse points are not permitted in the trusted path: $currentPath" }
     }
 }
 
 function Assert-NoReparseTree {
     param(
-        [Parameter(Mandatory)]
-        [string]$Path,
-        [Parameter(Mandatory)]
-        [string]$TrustedRoot
+        [Parameter(Mandatory)] [string]$Path,
+        [Parameter(Mandatory)] [string]$TrustedRoot
     )
 
     Assert-TrustedPath -Path $Path -TrustedRoot $TrustedRoot
-    if (-not (Test-Path -LiteralPath $Path)) {
-        return
-    }
+    if (-not (Test-Path -LiteralPath $Path)) { return }
 
     $item = Get-Item -LiteralPath $Path -Force
-    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-        throw "Reparse points are not permitted in recursive operations: $Path"
-    }
-
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "Reparse points are not permitted in recursive operations: $Path" }
     if ($item.PSIsContainer) {
         foreach ($child in Get-ChildItem -LiteralPath $item.FullName -Force) {
             Assert-NoReparseTree -Path $child.FullName -TrustedRoot $TrustedRoot
@@ -71,45 +56,129 @@ function Assert-NoReparseTree {
     }
 }
 
-$publishPath = Resolve-Path -LiteralPath $PublishDirectory
-if (-not (Test-Path -LiteralPath $publishPath.Path -PathType Container)) {
-    throw "Publish directory does not exist: $PublishDirectory"
+function Assert-OwnedInstall {
+    param(
+        [Parameter(Mandatory)] [string]$Path,
+        [Parameter(Mandatory)] [string]$TrustedRoot
+    )
+
+    Assert-NoReparseTree -Path $Path -TrustedRoot $TrustedRoot
+    $installItem = Get-Item -LiteralPath $Path -Force
+    if (-not $installItem.PSIsContainer) { throw "Install target is not a directory: $Path" }
+
+    $executablePath = Join-Path -Path $Path -ChildPath 'RgbTelemetryController.App.exe'
+    $markerPath = Join-Path -Path $Path -ChildPath $InstallMarkerFileName
+    if (-not (Test-Path -LiteralPath $executablePath -PathType Leaf) -or -not (Test-Path -LiteralPath $markerPath -PathType Leaf)) {
+        throw 'Expected executable and install marker were not found; refusing to treat this directory as application-owned.'
+    }
+
+    $markerContent = Get-Content -LiteralPath $markerPath -Raw
+    if ($markerContent -cne $InstallMarkerContent) { throw 'Install marker content is invalid; refusing to treat this directory as application-owned.' }
 }
+
+$publishPath = Resolve-Path -LiteralPath $PublishDirectory
+if (-not (Test-Path -LiteralPath $publishPath.Path -PathType Container)) { throw "Publish directory does not exist: $PublishDirectory" }
 Assert-NoReparseTree -Path $publishPath.Path -TrustedRoot $publishPath.Path
 
+$reservedPublishMarker = Get-ChildItem -LiteralPath $publishPath.Path -Force -Recurse | Where-Object { $_.Name -ieq $InstallMarkerFileName } | Select-Object -First 1
+if ($null -ne $reservedPublishMarker) { throw "Publish directory must not contain $InstallMarkerFileName." }
 $sourceExe = Join-Path -Path $publishPath.Path -ChildPath 'RgbTelemetryController.App.exe'
-if (-not (Test-Path -LiteralPath $sourceExe -PathType Leaf)) {
-    throw "Publish directory must contain RgbTelemetryController.App.exe."
-}
+if (-not (Test-Path -LiteralPath $sourceExe -PathType Leaf)) { throw 'Publish directory must contain RgbTelemetryController.App.exe.' }
 
 $localAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
-if ([string]::IsNullOrWhiteSpace($localAppData)) {
-    throw 'LocalApplicationData could not be resolved.'
-}
+if ([string]::IsNullOrWhiteSpace($localAppData)) { throw 'LocalApplicationData could not be resolved.' }
 
 $localAppDataPath = [IO.Path]::GetFullPath($localAppData)
 $programsDirectory = [IO.Path]::GetFullPath((Join-Path -Path $localAppDataPath -ChildPath 'Programs'))
-$installDir = [IO.Path]::GetFullPath((Join-Path -Path $programsDirectory -ChildPath 'RgbTelemetryController'))
-$installMarker = Join-Path -Path $installDir -ChildPath '.rgb-telemetry-controller-install'
-Assert-NoReparseTree -Path $programsDirectory -TrustedRoot $localAppDataPath
-Assert-NoReparseTree -Path $installDir -TrustedRoot $localAppDataPath
-
-New-Item -ItemType Directory -Path $installDir -Force | Out-Null
-Assert-NoReparseTree -Path $installDir -TrustedRoot $localAppDataPath
-Get-ChildItem -LiteralPath $publishPath.Path -Force | Copy-Item -Destination $installDir -Recurse -Force
-
-$installedExe = [IO.Path]::GetFullPath((Join-Path -Path $installDir -ChildPath 'RgbTelemetryController.App.exe'))
-Assert-NoReparseTree -Path $installDir -TrustedRoot $localAppDataPath
-if (-not (Test-Path -LiteralPath $installedExe -PathType Leaf)) {
-    throw 'The installed executable was not found after copying the publish directory.'
+Assert-TrustedPath -Path $programsDirectory -TrustedRoot $localAppDataPath
+if (-not (Test-Path -LiteralPath $programsDirectory)) {
+    New-Item -ItemType Directory -Path $programsDirectory -Force | Out-Null
+    Assert-NoReparseTree -Path $programsDirectory -TrustedRoot $localAppDataPath
 }
-Set-Content -LiteralPath $installMarker -Value 'RgbTelemetryController install marker v1' -NoNewline
 
-$taskName = 'RgbTelemetryController'
+$installDir = [IO.Path]::GetFullPath((Join-Path -Path $programsDirectory -ChildPath $taskName))
+$isUpdate = Test-Path -LiteralPath $installDir
+if ($isUpdate) {
+    Assert-OwnedInstall -Path $installDir -TrustedRoot $localAppDataPath
+} else {
+    Assert-TrustedPath -Path $installDir -TrustedRoot $localAppDataPath
+}
+
+$stagingDir = [IO.Path]::GetFullPath((Join-Path -Path $programsDirectory -ChildPath "$taskName.staging.$([Guid]::NewGuid().ToString('N'))"))
+$backupDir = [IO.Path]::GetFullPath((Join-Path -Path $programsDirectory -ChildPath "$taskName.backup.$([Guid]::NewGuid().ToString('N'))"))
+$stagingMarker = Join-Path -Path $stagingDir -ChildPath $InstallMarkerFileName
+Assert-TrustedPath -Path $stagingDir -TrustedRoot $localAppDataPath
+Assert-TrustedPath -Path $backupDir -TrustedRoot $localAppDataPath
+if ((Test-Path -LiteralPath $stagingDir) -or (Test-Path -LiteralPath $backupDir)) {
+    throw 'Staging or backup directory already exists; refusing to reuse it.'
+}
+
+$stagingCreated = $false
+try {
+    New-Item -ItemType Directory -Path $stagingDir | Out-Null
+    $stagingCreated = $true
+    Assert-NoReparseTree -Path $stagingDir -TrustedRoot $localAppDataPath
+    Get-ChildItem -LiteralPath $publishPath.Path -Force | Where-Object { $_.Name -ine $InstallMarkerFileName } | Copy-Item -Destination $stagingDir -Recurse -Force
+
+    Assert-NoReparseTree -Path $stagingDir -TrustedRoot $localAppDataPath
+    $stagedExe = Join-Path -Path $stagingDir -ChildPath 'RgbTelemetryController.App.exe'
+    if (-not (Test-Path -LiteralPath $stagedExe -PathType Leaf)) { throw 'The staged executable was not found after copying the publish directory.' }
+    Set-Content -LiteralPath $stagingMarker -Value $InstallMarkerContent -NoNewline
+    Assert-NoReparseTree -Path $stagingDir -TrustedRoot $localAppDataPath
+    Assert-OwnedInstall -Path $stagingDir -TrustedRoot $localAppDataPath
+
+    if (-not $isUpdate) {
+        Move-Item -LiteralPath $stagingDir -Destination $installDir
+        Assert-NoReparseTree -Path $installDir -TrustedRoot $localAppDataPath
+        $stagingCreated = $false
+        Assert-OwnedInstall -Path $installDir -TrustedRoot $localAppDataPath
+    } else {
+        $backupMoved = $false
+        try {
+            Move-Item -LiteralPath $installDir -Destination $backupDir
+            Assert-NoReparseTree -Path $backupDir -TrustedRoot $localAppDataPath
+            $backupMoved = $true
+            Assert-OwnedInstall -Path $backupDir -TrustedRoot $localAppDataPath
+
+            Move-Item -LiteralPath $stagingDir -Destination $installDir
+            Assert-NoReparseTree -Path $installDir -TrustedRoot $localAppDataPath
+            $stagingCreated = $false
+            Assert-OwnedInstall -Path $installDir -TrustedRoot $localAppDataPath
+        } catch {
+            if ($backupMoved -and (Test-Path -LiteralPath $backupDir)) {
+                Assert-OwnedInstall -Path $backupDir -TrustedRoot $localAppDataPath
+                if (Test-Path -LiteralPath $installDir) {
+                    Assert-OwnedInstall -Path $installDir -TrustedRoot $localAppDataPath
+                    Assert-NoReparseTree -Path $installDir -TrustedRoot $localAppDataPath
+                    Remove-Item -LiteralPath $installDir -Recurse -Force
+                }
+
+                Move-Item -LiteralPath $backupDir -Destination $installDir
+                Assert-NoReparseTree -Path $installDir -TrustedRoot $localAppDataPath
+                Assert-OwnedInstall -Path $installDir -TrustedRoot $localAppDataPath
+            }
+
+            throw
+        }
+
+        Assert-OwnedInstall -Path $installDir -TrustedRoot $localAppDataPath
+        Assert-OwnedInstall -Path $backupDir -TrustedRoot $localAppDataPath
+        Assert-NoReparseTree -Path $backupDir -TrustedRoot $localAppDataPath
+        Remove-Item -LiteralPath $backupDir -Recurse -Force
+    }
+} catch {
+    if ($stagingCreated -and (Test-Path -LiteralPath $stagingDir)) {
+        Assert-NoReparseTree -Path $stagingDir -TrustedRoot $localAppDataPath
+        Remove-Item -LiteralPath $stagingDir -Recurse -Force
+    }
+
+    throw
+}
+
+$installedExe = Join-Path -Path $installDir -ChildPath 'RgbTelemetryController.App.exe'
+Assert-OwnedInstall -Path $installDir -TrustedRoot $localAppDataPath
 $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-if ([string]::IsNullOrWhiteSpace($currentUser)) {
-    throw 'The current interactive user could not be resolved.'
-}
+if ([string]::IsNullOrWhiteSpace($currentUser)) { throw 'The current interactive user could not be resolved.' }
 
 $action = New-ScheduledTaskAction -Execute $installedExe
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $currentUser
