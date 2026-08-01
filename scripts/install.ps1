@@ -114,8 +114,12 @@ if ((Test-Path -LiteralPath $stagingDir) -or (Test-Path -LiteralPath $backupDir)
 }
 
 $stagingCreated = $false
+$stagingMoved = $false
+$backupMoved = $false
+$rollbackMoved = $false
 try {
     New-Item -ItemType Directory -Path $stagingDir | Out-Null
+    Assert-NoReparseTree -Path $stagingDir -TrustedRoot $localAppDataPath
     $stagingCreated = $true
     Assert-NoReparseTree -Path $stagingDir -TrustedRoot $localAppDataPath
     Get-ChildItem -LiteralPath $publishPath.Path -Force | Where-Object { $_.Name -ine $InstallMarkerFileName } | Copy-Item -Destination $stagingDir -Recurse -Force
@@ -128,46 +132,62 @@ try {
     Assert-OwnedInstall -Path $stagingDir -TrustedRoot $localAppDataPath
 
     if (-not $isUpdate) {
-        Move-Item -LiteralPath $stagingDir -Destination $installDir
+        Assert-NoReparseTree -Path $stagingDir -TrustedRoot $localAppDataPath
+        Assert-NoReparseTree -Path $installDir -TrustedRoot $localAppDataPath
+        [System.IO.Directory]::Move($stagingDir, $installDir)
+        $stagingMoved = $true
         Assert-NoReparseTree -Path $installDir -TrustedRoot $localAppDataPath
         $stagingCreated = $false
         Assert-OwnedInstall -Path $installDir -TrustedRoot $localAppDataPath
     } else {
-        $backupMoved = $false
         try {
-            Move-Item -LiteralPath $installDir -Destination $backupDir
+            Assert-NoReparseTree -Path $installDir -TrustedRoot $localAppDataPath
             Assert-NoReparseTree -Path $backupDir -TrustedRoot $localAppDataPath
+            [System.IO.Directory]::Move($installDir, $backupDir)
             $backupMoved = $true
+            Assert-NoReparseTree -Path $backupDir -TrustedRoot $localAppDataPath
             Assert-OwnedInstall -Path $backupDir -TrustedRoot $localAppDataPath
 
-            Move-Item -LiteralPath $stagingDir -Destination $installDir
+            Assert-NoReparseTree -Path $stagingDir -TrustedRoot $localAppDataPath
+            Assert-NoReparseTree -Path $installDir -TrustedRoot $localAppDataPath
+            [System.IO.Directory]::Move($stagingDir, $installDir)
+            $stagingMoved = $true
             Assert-NoReparseTree -Path $installDir -TrustedRoot $localAppDataPath
             $stagingCreated = $false
             Assert-OwnedInstall -Path $installDir -TrustedRoot $localAppDataPath
+
+            Assert-OwnedInstall -Path $installDir -TrustedRoot $localAppDataPath
+            Assert-OwnedInstall -Path $backupDir -TrustedRoot $localAppDataPath
+            Assert-NoReparseTree -Path $backupDir -TrustedRoot $localAppDataPath
+            Remove-Item -LiteralPath $backupDir -Recurse -Force
+            $backupMoved = $false
         } catch {
             if ($backupMoved -and (Test-Path -LiteralPath $backupDir)) {
                 Assert-OwnedInstall -Path $backupDir -TrustedRoot $localAppDataPath
-                if (Test-Path -LiteralPath $installDir) {
+                if ($stagingMoved -and (Test-Path -LiteralPath $installDir)) {
                     Assert-OwnedInstall -Path $installDir -TrustedRoot $localAppDataPath
                     Assert-NoReparseTree -Path $installDir -TrustedRoot $localAppDataPath
                     Remove-Item -LiteralPath $installDir -Recurse -Force
                 }
 
-                Move-Item -LiteralPath $backupDir -Destination $installDir
+                Assert-NoReparseTree -Path $backupDir -TrustedRoot $localAppDataPath
+                Assert-NoReparseTree -Path $installDir -TrustedRoot $localAppDataPath
+                [System.IO.Directory]::Move($backupDir, $installDir)
+                $rollbackMoved = $true
                 Assert-NoReparseTree -Path $installDir -TrustedRoot $localAppDataPath
                 Assert-OwnedInstall -Path $installDir -TrustedRoot $localAppDataPath
+                $backupMoved = $false
             }
 
             throw
         }
-
-        Assert-OwnedInstall -Path $installDir -TrustedRoot $localAppDataPath
-        Assert-OwnedInstall -Path $backupDir -TrustedRoot $localAppDataPath
-        Assert-NoReparseTree -Path $backupDir -TrustedRoot $localAppDataPath
-        Remove-Item -LiteralPath $backupDir -Recurse -Force
     }
 } catch {
-    if ($stagingCreated -and (Test-Path -LiteralPath $stagingDir)) {
+    if ($stagingMoved -and -not $isUpdate -and (Test-Path -LiteralPath $installDir)) {
+        Assert-OwnedInstall -Path $installDir -TrustedRoot $localAppDataPath
+        Assert-NoReparseTree -Path $installDir -TrustedRoot $localAppDataPath
+        Remove-Item -LiteralPath $installDir -Recurse -Force
+    } elseif ($stagingCreated -and (Test-Path -LiteralPath $stagingDir)) {
         Assert-NoReparseTree -Path $stagingDir -TrustedRoot $localAppDataPath
         Remove-Item -LiteralPath $stagingDir -Recurse -Force
     }
