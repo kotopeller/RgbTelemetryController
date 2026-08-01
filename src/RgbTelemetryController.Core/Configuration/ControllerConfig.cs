@@ -13,11 +13,11 @@ public enum ArgbChannel
 
 public sealed record ChannelMapping
 {
-    public ArgbChannel Front { get; init; }
+    public ArgbChannel Front { get; }
 
-    public ArgbChannel WaterBlock { get; init; }
+    public ArgbChannel WaterBlock { get; }
 
-    public ArgbChannel Internal { get; init; }
+    public ArgbChannel Internal { get; }
 
     [JsonConstructor]
     public ChannelMapping(ArgbChannel front, ArgbChannel waterBlock, ArgbChannel @internal)

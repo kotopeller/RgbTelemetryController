@@ -33,6 +33,18 @@ public sealed class JsonConfigStoreTests
             new ChannelMapping(ArgbChannel.Strip1, ArgbChannel.Strip1, ArgbChannel.Strip3));
 
     [Fact]
+    public void Mapping_properties_are_immutable()
+    {
+        foreach (var propertyName in new[] { nameof(ChannelMapping.Front), nameof(ChannelMapping.WaterBlock), nameof(ChannelMapping.Internal) })
+        {
+            var property = typeof(ChannelMapping).GetProperty(propertyName);
+
+            Assert.NotNull(property);
+            Assert.Null(property!.GetSetMethod(nonPublic: true));
+        }
+    }
+
+    [Fact]
     public async Task Malformed_json_is_backed_up_and_replaced_with_defaults()
     {
         using var temp = new TemporaryDirectory();
@@ -71,6 +83,24 @@ public sealed class JsonConfigStoreTests
     {
         using var temp = new TemporaryDirectory();
         await File.WriteAllTextAsync(Path.Combine(temp.Path, "config.json"), "{\"SchemaVersion\":2}");
+        var store = new JsonConfigStore(temp.Path, TimeProvider.System);
+
+        var loaded = await store.LoadOrCreateAsync(CancellationToken.None);
+
+        var defaults = ControllerConfig.CreateDefault();
+        Assert.Equal(defaults.LastMode, loaded.LastMode);
+        Assert.Equal(defaults.TemperatureGradient, loaded.TemperatureGradient);
+        Assert.Equal(defaults.LoadGradient, loaded.LoadGradient);
+        Assert.Single(Directory.GetFiles(temp.Path, "config.invalid-*.json"));
+    }
+
+    [Theory]
+    [InlineData("1.5")]
+    [InlineData("2147483648")]
+    public async Task Non_integer_or_out_of_range_schema_is_backed_up_and_replaced_with_defaults(string schemaVersion)
+    {
+        using var temp = new TemporaryDirectory();
+        await File.WriteAllTextAsync(Path.Combine(temp.Path, "config.json"), $"{{\"SchemaVersion\":{schemaVersion}}}");
         var store = new JsonConfigStore(temp.Path, TimeProvider.System);
 
         var loaded = await store.LoadOrCreateAsync(CancellationToken.None);

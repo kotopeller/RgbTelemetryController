@@ -53,6 +53,10 @@ public sealed class JsonConfigStore
         {
             return await ReplaceInvalidConfigurationAsync(cancellationToken);
         }
+        catch (FormatException)
+        {
+            return await ReplaceInvalidConfigurationAsync(cancellationToken);
+        }
         catch (ArgumentException)
         {
             return await ReplaceInvalidConfigurationAsync(cancellationToken);
