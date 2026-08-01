@@ -124,6 +124,23 @@ public sealed class JsonConfigStoreTests
     }
 
     [Fact]
+    public async Task Concurrent_saves_are_serialized_around_the_shared_temporary_file()
+    {
+        using var temp = new TemporaryDirectory();
+        var store = new JsonConfigStore(temp.Path, TimeProvider.System);
+        var first = ControllerConfig.CreateDefault() with { LastMode = OperatingMode.InteriorOnly };
+        var second = ControllerConfig.CreateDefault() with { LastMode = OperatingMode.AllOff };
+
+        await Task.WhenAll(
+            store.SaveAsync(first, CancellationToken.None),
+            store.SaveAsync(second, CancellationToken.None));
+
+        var loaded = await store.LoadOrCreateAsync(CancellationToken.None);
+        Assert.Equal(OperatingMode.AllOff, loaded.LastMode);
+        Assert.False(File.Exists(Path.Combine(temp.Path, "config.json.tmp")));
+    }
+
+    [Fact]
     public async Task Backup_names_use_utc_time_and_avoid_collisions()
     {
         using var temp = new TemporaryDirectory();

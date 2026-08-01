@@ -17,6 +17,7 @@ public sealed class TrayCommandModel
     private readonly ControllerLoop _controller;
     private readonly IControllerConfigStore _configStore;
     private readonly IChannelMappingDialog _mappingDialog;
+    private readonly SemaphoreSlim _mutationGate = new(1, 1);
 
     public TrayCommandModel(
         ControllerLoop controller,
@@ -37,15 +38,31 @@ public sealed class TrayCommandModel
 
     public async Task SelectModeAsync(OperatingMode mode, CancellationToken cancellationToken)
     {
-        await _controller.SetModeAsync(mode, cancellationToken);
-        var updated = Config with { LastMode = mode };
-        await _configStore.SaveAsync(updated, cancellationToken);
-        Config = updated;
+        await _mutationGate.WaitAsync(cancellationToken);
+        try
+        {
+            var updated = Config with { LastMode = mode };
+            await _configStore.SaveAsync(updated, cancellationToken);
+            await _controller.SetModeAsync(mode, CancellationToken.None);
+            Config = updated;
+        }
+        finally
+        {
+            _mutationGate.Release();
+        }
     }
 
     public async Task<bool> IdentifyChannelsAsync(CancellationToken cancellationToken)
     {
-        return await _controller.IdentifyChannelsAsync(ShowAndPersistMappingAsync, cancellationToken);
+        await _mutationGate.WaitAsync(cancellationToken);
+        try
+        {
+            return await _controller.IdentifyChannelsAsync(ShowAndPersistMappingAsync, cancellationToken);
+        }
+        finally
+        {
+            _mutationGate.Release();
+        }
     }
 
     private async ValueTask<ChannelMapping?> ShowAndPersistMappingAsync(CancellationToken cancellationToken)

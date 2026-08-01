@@ -130,15 +130,83 @@ public sealed class ChannelMappingDialog : Form
         selector.SelectedIndex = (int)channel - 1;
 }
 
+internal interface IChannelMappingModalView : IDisposable
+{
+    ChannelMapping? Mapping { get; }
+
+    DialogResult ShowDialog();
+
+    void PostCancel();
+}
+
+internal interface IChannelMappingModalViewFactory
+{
+    IChannelMappingModalView Create(ChannelMapping? current);
+}
+
+internal sealed class ChannelMappingModalViewFactory : IChannelMappingModalViewFactory
+{
+    public IChannelMappingModalView Create(ChannelMapping? current) => new ChannelMappingModalView(current);
+}
+
+internal sealed class ChannelMappingModalView : IChannelMappingModalView
+{
+    private readonly ChannelMappingDialog _dialog;
+    private readonly SynchronizationContext _uiContext;
+
+    public ChannelMappingModalView(ChannelMapping? current)
+    {
+        _dialog = new(current);
+        _uiContext = SynchronizationContext.Current
+            ?? throw new InvalidOperationException("The channel mapping dialog requires a UI synchronization context.");
+    }
+
+    public ChannelMapping? Mapping => _dialog.Mapping;
+
+    public DialogResult ShowDialog() => _dialog.ShowDialog();
+
+    public void PostCancel() =>
+        _uiContext.Post(static state => ((ChannelMappingModalView)state!).CancelOnUiThread(), this);
+
+    public void Dispose() => _dialog.Dispose();
+
+    private void CancelOnUiThread()
+    {
+        if (_dialog.IsDisposed)
+        {
+            return;
+        }
+
+        _dialog.DialogResult = DialogResult.Cancel;
+        _dialog.Close();
+    }
+}
+
 public sealed class ChannelMappingDialogService : IChannelMappingDialog
 {
+    private readonly IChannelMappingModalViewFactory _viewFactory;
+
+    public ChannelMappingDialogService()
+        : this(new ChannelMappingModalViewFactory())
+    {
+    }
+
+    internal ChannelMappingDialogService(IChannelMappingModalViewFactory viewFactory)
+    {
+        _viewFactory = viewFactory ?? throw new ArgumentNullException(nameof(viewFactory));
+    }
+
     public ValueTask<ChannelMapping?> ShowAsync(
         ChannelMapping? current,
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        using var dialog = new ChannelMappingDialog(current);
-        var result = dialog.ShowDialog();
-        return ValueTask.FromResult(result == DialogResult.OK ? dialog.Mapping : null);
+        using var view = _viewFactory.Create(current);
+        using var registration = cancellationToken.Register(
+            static state => ((IChannelMappingModalView)state!).PostCancel(),
+            view);
+        var result = view.ShowDialog();
+        cancellationToken.ThrowIfCancellationRequested();
+        return ValueTask.FromResult(result == DialogResult.OK ? view.Mapping : null);
     }
 }

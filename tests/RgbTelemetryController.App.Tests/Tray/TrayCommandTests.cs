@@ -27,6 +27,69 @@ public sealed class TrayCommandTests
     }
 
     [Fact]
+    public async Task Failed_mode_persistence_leaves_runtime_config_and_check_state_unchanged()
+    {
+        var fixture = TrayFixture.Create();
+        fixture.Store.NextSaveError = new IOException("save failed");
+
+        await Assert.ThrowsAsync<IOException>(() =>
+            fixture.Commands.SelectModeAsync(OperatingMode.AllOff, CancellationToken.None));
+
+        Assert.Equal(OperatingMode.Dynamic, fixture.Config.LastMode);
+        Assert.Equal(OperatingMode.Dynamic, fixture.Store.Current.LastMode);
+        Assert.True(fixture.IsChecked(OperatingMode.Dynamic));
+        Assert.False(fixture.IsChecked(OperatingMode.AllOff));
+    }
+
+    [Fact]
+    public async Task Overlapping_mode_then_mapping_commands_preserve_both_mutations()
+    {
+        var fixture = TrayFixture.Create();
+        var mapping = new ChannelMapping(ArgbChannel.Strip2, ArgbChannel.Strip3, ArgbChannel.Strip1);
+        fixture.Dialog.Result = mapping;
+        fixture.Store.BlockNextSave();
+
+        var modeCommand = fixture.Commands.SelectModeAsync(
+            OperatingMode.InteriorOnly,
+            CancellationToken.None);
+        await fixture.Store.SaveStarted;
+        var mappingCommand = fixture.Commands.IdentifyChannelsAsync(CancellationToken.None);
+
+        await Task.Yield();
+        Assert.False(fixture.Dialog.ShowStarted.IsCompleted);
+        fixture.Store.ReleaseSave();
+        await Task.WhenAll(modeCommand, mappingCommand);
+
+        Assert.Equal(OperatingMode.InteriorOnly, fixture.Config.LastMode);
+        Assert.Equal(mapping, fixture.Config.Channels);
+        Assert.Equal(fixture.Config, fixture.Store.Current);
+        Assert.Equal(1, fixture.Store.MaximumConcurrentSaves);
+    }
+
+    [Fact]
+    public async Task Overlapping_mode_commands_finish_in_serialized_order()
+    {
+        var fixture = TrayFixture.Create();
+        fixture.Store.BlockNextSave();
+
+        var first = fixture.Commands.SelectModeAsync(
+            OperatingMode.InteriorOnly,
+            CancellationToken.None);
+        await fixture.Store.SaveStarted;
+        var second = fixture.Commands.SelectModeAsync(
+            OperatingMode.AllOff,
+            CancellationToken.None);
+
+        fixture.Store.ReleaseSave();
+        await Task.WhenAll(first, second);
+
+        Assert.Equal(OperatingMode.AllOff, fixture.Config.LastMode);
+        Assert.Equal(OperatingMode.AllOff, fixture.Store.Current.LastMode);
+        Assert.True(fixture.IsChecked(OperatingMode.AllOff));
+        Assert.Equal(1, fixture.Store.MaximumConcurrentSaves);
+    }
+
+    [Fact]
     public async Task Identification_keeps_periodic_output_paused_until_saved_mapping_is_installed()
     {
         var fixture = TrayFixture.Create();
@@ -217,20 +280,98 @@ public sealed class TrayCommandTests
         public bool IsChecked(OperatingMode mode) => Commands.IsModeChecked(mode);
     }
 
-    private sealed class InMemoryConfigStore(ControllerConfig initial) : IControllerConfigStore
+    private sealed class InMemoryConfigStore : IControllerConfigStore
     {
-        public ControllerConfig Current { get; private set; } = initial;
-        public List<ControllerConfig> Saved { get; } = [];
+        private readonly object _gate = new();
+        private readonly List<ControllerConfig> _saved = [];
+        private ControllerConfig _current;
+        private TaskCompletionSource? _saveStarted;
+        private TaskCompletionSource? _releaseSave;
+        private bool _blockClaimed;
+        private int _concurrentSaves;
+
+        public InMemoryConfigStore(ControllerConfig initial)
+        {
+            _current = initial;
+        }
+
+        public ControllerConfig Current
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _current;
+                }
+            }
+        }
+
+        public IReadOnlyList<ControllerConfig> Saved
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _saved.ToArray();
+                }
+            }
+        }
+
+        public Exception? NextSaveError { get; set; }
+        public int MaximumConcurrentSaves { get; private set; }
+        public Task SaveStarted => _saveStarted?.Task ?? Task.CompletedTask;
 
         public Task<ControllerConfig> LoadOrCreateAsync(CancellationToken cancellationToken) =>
             Task.FromResult(Current);
 
-        public Task SaveAsync(ControllerConfig config, CancellationToken cancellationToken)
+        public async Task SaveAsync(ControllerConfig config, CancellationToken cancellationToken)
         {
-            Current = config;
-            Saved.Add(config);
-            return Task.CompletedTask;
+            var concurrent = Interlocked.Increment(ref _concurrentSaves);
+            MaximumConcurrentSaves = Math.Max(MaximumConcurrentSaves, concurrent);
+            try
+            {
+                if (NextSaveError is { } error)
+                {
+                    NextSaveError = null;
+                    throw error;
+                }
+
+                Task? release = null;
+                lock (_gate)
+                {
+                    if (_releaseSave is not null && !_blockClaimed)
+                    {
+                        _blockClaimed = true;
+                        _saveStarted!.TrySetResult();
+                        release = _releaseSave.Task;
+                    }
+                }
+
+                if (release is not null)
+                {
+                    await release.WaitAsync(cancellationToken);
+                }
+
+                lock (_gate)
+                {
+                    _current = config;
+                    _saved.Add(config);
+                }
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _concurrentSaves);
+            }
         }
+
+        public void BlockNextSave()
+        {
+            _saveStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            _releaseSave = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            _blockClaimed = false;
+        }
+
+        public void ReleaseSave() => _releaseSave?.TrySetResult();
     }
 
     private sealed class FakeDialog : IChannelMappingDialog

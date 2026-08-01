@@ -18,6 +18,7 @@ public sealed class JsonConfigStore : IControllerConfigStore
     private readonly string _configPath;
     private readonly string _temporaryPath;
     private readonly TimeProvider _timeProvider;
+    private readonly SemaphoreSlim _saveGate = new(1, 1);
     private readonly JsonSerializerOptions _jsonOptions = new()
     {
         PropertyNameCaseInsensitive = true,
@@ -82,31 +83,40 @@ public sealed class JsonConfigStore : IControllerConfigStore
     {
         ArgumentNullException.ThrowIfNull(config);
         config.Validate();
-        Directory.CreateDirectory(Path.GetDirectoryName(_configPath)!);
+        await _saveGate.WaitAsync(cancellationToken);
 
         try
         {
-            await using (var stream = new FileStream(
-                _temporaryPath,
-                FileMode.Create,
-                FileAccess.Write,
-                FileShare.None,
-                bufferSize: 4096,
-                FileOptions.Asynchronous | FileOptions.WriteThrough))
-            {
-                await JsonSerializer.SerializeAsync(stream, config, _jsonOptions, cancellationToken);
-                await stream.FlushAsync(cancellationToken);
-                stream.Flush(flushToDisk: true);
-            }
+            Directory.CreateDirectory(Path.GetDirectoryName(_configPath)!);
 
-            File.Move(_temporaryPath, _configPath, overwrite: true);
+            try
+            {
+                await using (var stream = new FileStream(
+                    _temporaryPath,
+                    FileMode.Create,
+                    FileAccess.Write,
+                    FileShare.None,
+                    bufferSize: 4096,
+                    FileOptions.Asynchronous | FileOptions.WriteThrough))
+                {
+                    await JsonSerializer.SerializeAsync(stream, config, _jsonOptions, cancellationToken);
+                    await stream.FlushAsync(cancellationToken);
+                    stream.Flush(flushToDisk: true);
+                }
+
+                File.Move(_temporaryPath, _configPath, overwrite: true);
+            }
+            finally
+            {
+                if (File.Exists(_temporaryPath))
+                {
+                    File.Delete(_temporaryPath);
+                }
+            }
         }
         finally
         {
-            if (File.Exists(_temporaryPath))
-            {
-                File.Delete(_temporaryPath);
-            }
+            _saveGate.Release();
         }
     }
 
