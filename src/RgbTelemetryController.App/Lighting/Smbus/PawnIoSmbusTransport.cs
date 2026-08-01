@@ -50,11 +50,15 @@ public sealed class PawnIoSmbusTransport : ISmbusTransport
     public static PawnIoSmbusTransport Open()
     {
         var handle = IntPtr.Zero;
+        var owned = false;
         try
         {
             var hr = NativeMethods.pawnio_open(out handle);
             if (hr < 0 || handle == IntPtr.Zero)
             {
+                // PawnIOLib.h does not document whether a failing hr can still leave a
+                // non-zero handle that must not be closed. Undocumented, so we don't guess:
+                // the finally below closes whatever pawnio_open wrote whenever it is non-zero.
                 throw new InvalidOperationException(NotAvailableMessage);
             }
 
@@ -64,22 +68,25 @@ public sealed class PawnIoSmbusTransport : ISmbusTransport
             {
                 throw new InvalidOperationException(ModuleNotAvailableMessage);
             }
+
+            var busMutex = new Mutex(false, MutexName);
+            owned = true; // ownership of handle now transfers to the returned instance
+            return new PawnIoSmbusTransport(handle, busMutex);
         }
         catch (Exception exception) when (exception is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
         {
+            // EntryPointNotFoundException can fire on pawnio_load (e.g. an older PawnIOLib.dll
+            // missing that export) after pawnio_open already returned a real handle, so this
+            // path still needs the finally below to run rather than closing here itself.
             throw new InvalidOperationException(NotAvailableMessage, exception);
         }
-        catch
+        finally
         {
-            if (handle != IntPtr.Zero)
+            if (!owned && handle != IntPtr.Zero)
             {
                 NativeMethods.pawnio_close(handle);
             }
-
-            throw;
         }
-
-        return new PawnIoSmbusTransport(handle, new Mutex(false, MutexName));
     }
 
     private static byte[] ReadModuleResource()
