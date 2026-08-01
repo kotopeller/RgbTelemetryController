@@ -27,9 +27,6 @@ public sealed record ControllerRuntimeState(
 
 public sealed class ControllerLoop
 {
-    private const double CriticalTemperatureC = 85;
-    private const double CriticalLoadPercent = 90;
-
     private readonly ConflictDetector _conflictDetector;
     private readonly IHardwareTelemetrySource _telemetrySource;
     private readonly ILightingBackend _lightingBackend;
@@ -42,6 +39,8 @@ public sealed class ControllerLoop
     private readonly MetricTracker _gpuCoreTracker;
     private readonly MetricTracker _cpuLoadTracker;
     private readonly MetricTracker _gpuLoadTracker;
+    private readonly double _criticalTemperatureC;
+    private readonly double _criticalLoadPercent;
     private readonly SemaphoreSlim _iterationGate = new(1, 1);
     private readonly object _stateGate = new();
     private readonly HashSet<string> _missingMetrics = new(StringComparer.Ordinal);
@@ -69,6 +68,8 @@ public sealed class ControllerLoop
         _timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
 
         _config.Validate();
+        _criticalTemperatureC = _config.TemperatureGradient[^1].Value;
+        _criticalLoadPercent = _config.LoadGradient[^1].Value;
         var timeConstant = TimeSpan.FromSeconds(_config.SmoothingTimeConstantSeconds);
         var holdDuration = TimeSpan.FromSeconds(_config.SensorHoldSeconds);
         _cpuPackageTracker = CreateTemperatureTracker(timeConstant, holdDuration);
@@ -114,6 +115,11 @@ public sealed class ControllerLoop
         var lightingReady = false;
         try
         {
+            if (!await RefreshConflictStateAsync(cancellationToken))
+            {
+                return false;
+            }
+
             lightingReady = await EnsureLightingAcquiredAsync(cancellationToken);
             if (!lightingReady)
             {
@@ -195,25 +201,10 @@ public sealed class ControllerLoop
         DateTimeOffset timestamp,
         CancellationToken cancellationToken)
     {
-        string? conflict;
-        try
+        if (!await RefreshConflictStateAsync(cancellationToken).ConfigureAwait(false))
         {
-            conflict = _conflictDetector.GetConflict();
-        }
-        catch (Exception exception)
-        {
-            LogError("conflict-scan", exception);
             return;
         }
-
-        if (conflict is not null)
-        {
-            await SuspendForConflictAsync(conflict, cancellationToken).ConfigureAwait(false);
-            return;
-        }
-
-        _activeConflict = null;
-        UpdateState(state => state with { IsSuspended = false, Conflict = null });
 
         if (_config.Channels is not null && !await EnsureLightingAcquiredAsync(cancellationToken).ConfigureAwait(false))
         {
@@ -279,6 +270,30 @@ public sealed class ControllerLoop
         await ReleaseLightingAsync(cancellationToken).ConfigureAwait(false);
     }
 
+    private async ValueTask<bool> RefreshConflictStateAsync(CancellationToken cancellationToken)
+    {
+        string? conflict;
+        try
+        {
+            conflict = _conflictDetector.GetConflict();
+        }
+        catch (Exception exception)
+        {
+            LogError("conflict-scan", exception);
+            return false;
+        }
+
+        if (conflict is not null)
+        {
+            await SuspendForConflictAsync(conflict, cancellationToken).ConfigureAwait(false);
+            return false;
+        }
+
+        _activeConflict = null;
+        UpdateState(state => state with { IsSuspended = false, Conflict = null });
+        return true;
+    }
+
     private async ValueTask<bool> EnsureLightingAcquiredAsync(CancellationToken cancellationToken)
     {
         if (_lightingAcquired)
@@ -304,10 +319,10 @@ public sealed class ControllerLoop
     }
 
     private TrackedTelemetry Track(RawTelemetry raw, DateTimeOffset timestamp) => new(
-        _cpuPackageTracker.Update(raw.CpuPackageC, timestamp, IsCritical(raw.CpuPackageC, CriticalTemperatureC)),
-        _gpuCoreTracker.Update(raw.GpuCoreC, timestamp, IsCritical(raw.GpuCoreC, CriticalTemperatureC)),
-        _cpuLoadTracker.Update(raw.CpuLoadPercent, timestamp, IsCritical(raw.CpuLoadPercent, CriticalLoadPercent)),
-        _gpuLoadTracker.Update(raw.GpuLoadPercent, timestamp, IsCritical(raw.GpuLoadPercent, CriticalLoadPercent)));
+        _cpuPackageTracker.Update(raw.CpuPackageC, timestamp, IsCritical(raw.CpuPackageC, _criticalTemperatureC)),
+        _gpuCoreTracker.Update(raw.GpuCoreC, timestamp, IsCritical(raw.GpuCoreC, _criticalTemperatureC)),
+        _cpuLoadTracker.Update(raw.CpuLoadPercent, timestamp, IsCritical(raw.CpuLoadPercent, _criticalLoadPercent)),
+        _gpuLoadTracker.Update(raw.GpuLoadPercent, timestamp, IsCritical(raw.GpuLoadPercent, _criticalLoadPercent)));
 
     private void UpdateMissingNotifications(TrackedTelemetry tracked)
     {

@@ -65,6 +65,40 @@ public sealed class ControllerLoopTests
     }
 
     [Fact]
+    public async Task Configured_gradient_high_endpoints_bypass_smoothing_for_temperature_and_load()
+    {
+        var config = ControllerFixture.DefaultConfig with
+        {
+            TemperatureGradient =
+            [
+                new(35, RgbColor.Blue),
+                new(50, RgbColor.Green),
+                new(65, RgbColor.Yellow),
+                new(75, RgbColor.Red)
+            ],
+            LoadGradient =
+            [
+                new(10, RgbColor.Green),
+                new(40, RgbColor.Yellow),
+                new(80, RgbColor.Red)
+            ]
+        };
+        var fixture = ControllerFixture.Create(
+            new RawTelemetry(35, 35, 10, 10),
+            config);
+        await fixture.Controller.RunIterationAsync(fixture.Now, CancellationToken.None);
+        fixture.Telemetry.Current = new RawTelemetry(75, 75, 80, 80);
+
+        await fixture.Controller.RunIterationAsync(
+            fixture.Now.AddSeconds(1),
+            CancellationToken.None);
+
+        Assert.All(
+            fixture.Lighting.Applied[^1].Frame.AllColors,
+            color => Assert.Equal(RgbColor.Red, color));
+    }
+
+    [Fact]
     public async Task Telemetry_exception_is_logged_as_missing_and_a_future_iteration_continues()
     {
         var fixture = ControllerFixture.Create(new RawTelemetry(70, 60, 10, 90));
@@ -144,6 +178,46 @@ public sealed class ControllerLoopTests
         Assert.Equal(1, fixture.Telemetry.ReadCount);
         Assert.Equal(0, fixture.Lighting.AcquireCount);
         Assert.Empty(fixture.Lighting.Applied);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Identification_suspends_before_Aura_access_when_a_conflict_is_running(
+        bool configured)
+    {
+        var config = ControllerFixture.DefaultConfig with
+        {
+            Channels = configured ? ControllerFixture.DefaultConfig.Channels : null
+        };
+        var fixture = ControllerFixture.Create(config: config);
+        if (configured)
+        {
+            await fixture.Controller.RunIterationAsync(fixture.Now, CancellationToken.None);
+        }
+
+        var acquireCountBeforeConflict = fixture.Lighting.AcquireCount;
+        var dialogCalls = 0;
+        fixture.Processes.Set("iCUE");
+
+        var identified = await fixture.Controller.IdentifyChannelsAsync(
+            _ =>
+            {
+                dialogCalls++;
+                return ValueTask.FromResult(ControllerFixture.DefaultConfig.Channels);
+            },
+            CancellationToken.None);
+
+        Assert.False(identified);
+        Assert.Equal(0, dialogCalls);
+        Assert.Equal(0, fixture.Lighting.IdentifyCount);
+        Assert.Equal(acquireCountBeforeConflict, fixture.Lighting.AcquireCount);
+        Assert.Equal(configured ? 1 : 0, fixture.Lighting.ReleaseCount);
+        Assert.False(fixture.Lighting.IsAcquired);
+        var state = fixture.Controller.GetStateSnapshot();
+        Assert.True(state.IsSuspended);
+        Assert.Equal("iCUE", state.Conflict);
+        Assert.Equal("conflict:icue", Assert.Single(fixture.Notifications.Items).Key);
     }
 
     [Fact]
@@ -422,7 +496,7 @@ public sealed class ControllerLoopTests
                 telemetrySource,
                 lighting,
                 config,
-                TelemetryColorPolicy.CreateDefault(),
+                TelemetryColorPolicy.Create(config),
                 notifications,
                 logger,
                 timeProvider ?? new FixedTimeProvider(FixedNow));
@@ -548,6 +622,7 @@ public sealed class ControllerLoopTests
         private TaskCompletionSource? _releaseApply;
 
         public int AcquireCount { get; private set; }
+        public int IdentifyCount { get; private set; }
         public int ReleaseCount { get; private set; }
         public int AcquireErrorsRemaining { get; set; }
         public int ReleaseErrorsRemaining { get; set; }
@@ -594,7 +669,11 @@ public sealed class ControllerLoopTests
             AfterApply?.Invoke();
         }
 
-        public ValueTask IdentifyAsync(CancellationToken cancellationToken) => ValueTask.CompletedTask;
+        public ValueTask IdentifyAsync(CancellationToken cancellationToken)
+        {
+            IdentifyCount++;
+            return ValueTask.CompletedTask;
+        }
 
         public ValueTask ReleaseAsync(CancellationToken cancellationToken)
         {

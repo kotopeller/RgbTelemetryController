@@ -89,9 +89,7 @@ public sealed class AppHost : IAsyncDisposable
 
         try
         {
-            var config = configStore.LoadOrCreateAsync(CancellationToken.None)
-                .GetAwaiter()
-                .GetResult();
+            var config = LoadConfigurationForBootstrap(configStore);
             telemetrySource = new LibreHardwareTelemetrySource();
             lightingBackend = new AuraLightingBackend();
             var notifier = new WinFormsRuntimeNotifier(uiContext);
@@ -121,19 +119,11 @@ public sealed class AppHost : IAsyncDisposable
             notifier.Attach(tray);
             return host;
         }
-        catch
+        catch (Exception exception)
         {
-            if (host is not null)
-            {
-                host.DisposeAsync().AsTask().GetAwaiter().GetResult();
-            }
-            else
-            {
-                telemetrySource?.DisposeAsync().AsTask().GetAwaiter().GetResult();
-                lightingBackend?.DisposeAsync().AsTask().GetAwaiter().GetResult();
-                logger.Dispose();
-            }
-
+            LogBootstrapFailure(logger, exception);
+            CleanupFailedBootstrap(host, telemetrySource, lightingBackend, logger);
+            ExceptionDispatchInfo.Capture(exception).Throw();
             throw;
         }
     }
@@ -141,11 +131,94 @@ public sealed class AppHost : IAsyncDisposable
     internal static AppHost CreateForTesting(IAppHostDependencies dependencies)
     {
         ArgumentNullException.ThrowIfNull(dependencies);
-        var config = dependencies.ConfigStore
-            .LoadOrCreateAsync(CancellationToken.None)
-            .GetAwaiter()
-            .GetResult();
-        return Create(dependencies, config);
+        try
+        {
+            var config = LoadConfigurationForBootstrap(dependencies.ConfigStore);
+            return Create(dependencies, config);
+        }
+        catch (Exception exception)
+        {
+            LogBootstrapFailure(dependencies.Logger, exception);
+            CleanupFailedBootstrap(
+                host: null,
+                dependencies.TelemetrySource,
+                dependencies.LightingBackend,
+                dependencies.Logger);
+            ExceptionDispatchInfo.Capture(exception).Throw();
+            throw;
+        }
+    }
+
+    private static ControllerConfig LoadConfigurationForBootstrap(
+        IControllerConfigStore configStore)
+    {
+        var currentContext = SynchronizationContext.Current;
+        try
+        {
+            SynchronizationContext.SetSynchronizationContext(null);
+            return configStore.LoadOrCreateAsync(CancellationToken.None)
+                .GetAwaiter()
+                .GetResult();
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(currentContext);
+        }
+    }
+
+    private static void LogBootstrapFailure(
+        ISanitizedAppLogger logger,
+        Exception exception)
+    {
+        try
+        {
+            logger.LogError("application-bootstrap", exception.GetType().Name);
+        }
+        catch
+        {
+        }
+    }
+
+    private static void CleanupFailedBootstrap(
+        AppHost? host,
+        IHardwareTelemetrySource? telemetrySource,
+        ILightingBackend? lightingBackend,
+        ISanitizedAppLogger logger)
+    {
+        if (host is not null)
+        {
+            DisposeBestEffort(host.DisposeAsync);
+            return;
+        }
+
+        if (telemetrySource is not null)
+        {
+            DisposeBestEffort(telemetrySource.DisposeAsync);
+        }
+
+        if (lightingBackend is not null)
+        {
+            DisposeBestEffort(lightingBackend.DisposeAsync);
+        }
+
+        try
+        {
+            (logger as IDisposable)?.Dispose();
+        }
+        catch
+        {
+        }
+    }
+
+    private static void DisposeBestEffort(Func<ValueTask> dispose)
+    {
+        try
+        {
+            dispose().AsTask().GetAwaiter().GetResult();
+        }
+        catch
+        {
+        }
     }
 
     private static AppHost Create(

@@ -37,6 +37,42 @@ public sealed class AppHostTests
     }
 
     [Fact]
+    public async Task Configuration_bootstrap_does_not_capture_a_non_pumping_WinForms_context()
+    {
+        var dependencies = YieldingDependencies.AllFake();
+
+        await RunOnStaThreadAsync(() =>
+        {
+            var uiContext = new WindowsFormsSynchronizationContext();
+            SynchronizationContext.SetSynchronizationContext(uiContext);
+            var host = AppHost.CreateForTesting(dependencies);
+            Assert.Same(uiContext, SynchronizationContext.Current);
+            host.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        });
+
+        Assert.Null(dependencies.ConfigStore.LoadContinuationContext);
+    }
+
+    [Fact]
+    public void Bootstrap_failure_is_logged_and_disposes_each_owned_resource_once()
+    {
+        var failure = new InvalidOperationException("sensitive bootstrap detail");
+        var dependencies = FailingDependencies.AllFake(failure);
+
+        var thrown = Assert.Throws<InvalidOperationException>(
+            () => AppHost.CreateForTesting(dependencies));
+
+        Assert.Same(failure, thrown);
+        Assert.Equal(
+            [("application-bootstrap", nameof(InvalidOperationException))],
+            dependencies.Logger.Entries);
+        Assert.Equal(1, dependencies.Telemetry.DisposeCount);
+        Assert.Equal(1, dependencies.Lighting.DisposeCount);
+        Assert.Equal(1, dependencies.Logger.DisposeCount);
+        Assert.DoesNotContain("sensitive bootstrap detail", dependencies.Logger.Entries[0].ErrorType);
+    }
+
+    [Fact]
     public async Task Concurrent_host_disposal_releases_each_owned_resource_once()
     {
         var dependencies = TestDependencies.AllFake();
@@ -142,6 +178,81 @@ public sealed class AppHostTests
         }
     }
 
+    private sealed record YieldingDependencies(
+        YieldingConfigStore ConfigStore,
+        FixedTelemetrySource Telemetry,
+        FakeLightingBackend Lighting,
+        EmptyProcessSnapshotSource Processes,
+        CollectingNotifier Notifier,
+        CollectingLogger Logger,
+        TimeProvider TimeProvider) : IAppHostDependencies
+    {
+        IControllerConfigStore IAppHostDependencies.ConfigStore => ConfigStore;
+
+        IHardwareTelemetrySource IAppHostDependencies.TelemetrySource => Telemetry;
+
+        ILightingBackend IAppHostDependencies.LightingBackend => Lighting;
+
+        IProcessSnapshotSource IAppHostDependencies.ProcessSnapshotSource => Processes;
+
+        IRuntimeNotifier IAppHostDependencies.Notifier => Notifier;
+
+        ISanitizedAppLogger IAppHostDependencies.Logger => Logger;
+
+        public static YieldingDependencies AllFake()
+        {
+            var config = ControllerConfig.CreateDefault() with
+            {
+                Channels = new ChannelMapping(
+                    ArgbChannel.Strip1,
+                    ArgbChannel.Strip2,
+                    ArgbChannel.Strip3)
+            };
+            return new(
+                new YieldingConfigStore(config),
+                new FixedTelemetrySource(new RawTelemetry(70, 60, 25, 75)),
+                new FakeLightingBackend(),
+                new EmptyProcessSnapshotSource(),
+                new CollectingNotifier(),
+                new CollectingLogger(),
+                new FixedTimeProvider(FixedNow));
+        }
+    }
+
+    private sealed record FailingDependencies(
+        FailingConfigStore ConfigStore,
+        FixedTelemetrySource Telemetry,
+        FakeLightingBackend Lighting,
+        EmptyProcessSnapshotSource Processes,
+        CollectingNotifier Notifier,
+        CollectingLogger Logger,
+        TimeProvider TimeProvider) : IAppHostDependencies
+    {
+        IControllerConfigStore IAppHostDependencies.ConfigStore => ConfigStore;
+
+        IHardwareTelemetrySource IAppHostDependencies.TelemetrySource => Telemetry;
+
+        ILightingBackend IAppHostDependencies.LightingBackend => Lighting;
+
+        IProcessSnapshotSource IAppHostDependencies.ProcessSnapshotSource => Processes;
+
+        IRuntimeNotifier IAppHostDependencies.Notifier => Notifier;
+
+        ISanitizedAppLogger IAppHostDependencies.Logger => Logger;
+
+        public static FailingDependencies AllFake(Exception failure)
+        {
+            return new(
+                new FailingConfigStore(failure),
+                new FixedTelemetrySource(new RawTelemetry(70, 60, 25, 75)),
+                new FakeLightingBackend(),
+                new EmptyProcessSnapshotSource(),
+                new CollectingNotifier(),
+                new CollectingLogger(),
+                new FixedTimeProvider(FixedNow));
+        }
+    }
+
     private sealed class InMemoryConfigStore(ControllerConfig config) : IControllerConfigStore
     {
         public ControllerConfig Current => config;
@@ -163,6 +274,31 @@ public sealed class AppHostTests
             config = updated;
             return Task.CompletedTask;
         }
+    }
+
+    private sealed class YieldingConfigStore(ControllerConfig config) : IControllerConfigStore
+    {
+        public SynchronizationContext? LoadContinuationContext { get; private set; }
+
+        public async Task<ControllerConfig> LoadOrCreateAsync(CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            await Task.Yield();
+            LoadContinuationContext = SynchronizationContext.Current;
+            return config;
+        }
+
+        public Task SaveAsync(ControllerConfig updated, CancellationToken cancellationToken) =>
+            Task.CompletedTask;
+    }
+
+    private sealed class FailingConfigStore(Exception failure) : IControllerConfigStore
+    {
+        public Task<ControllerConfig> LoadOrCreateAsync(CancellationToken cancellationToken) =>
+            Task.FromException<ControllerConfig>(failure);
+
+        public Task SaveAsync(ControllerConfig config, CancellationToken cancellationToken) =>
+            Task.CompletedTask;
     }
 
     private sealed class FixedTelemetrySource(RawTelemetry telemetry) : IHardwareTelemetrySource
@@ -319,6 +455,7 @@ public sealed class AppHostTests
                 completion.TrySetException(exception);
             }
         });
+        thread.IsBackground = true;
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
         return completion.Task.WaitAsync(TimeSpan.FromSeconds(10));
