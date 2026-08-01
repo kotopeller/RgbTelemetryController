@@ -8,6 +8,7 @@ public sealed class SingleInstanceGuard : IDisposable
     private static readonly HashSet<string> OwnedMutexNames = new(StringComparer.Ordinal);
     private readonly Mutex _mutex;
     private readonly string _mutexName;
+    private readonly int _ownerThreadId;
     private bool _ownsMutex;
     private bool _disposed;
 
@@ -15,6 +16,7 @@ public sealed class SingleInstanceGuard : IDisposable
     {
         _mutex = mutex;
         _mutexName = mutexName;
+        _ownerThreadId = Environment.CurrentManagedThreadId;
         _ownsMutex = true;
     }
 
@@ -70,19 +72,25 @@ public sealed class SingleInstanceGuard : IDisposable
         {
             lock (ProcessGate)
             {
+                if (Environment.CurrentManagedThreadId != _ownerThreadId)
+                {
+                    throw new InvalidOperationException("SingleInstanceGuard must be disposed on its owner thread.");
+                }
+
                 if (_disposed)
                 {
                     return;
                 }
 
-                _disposed = true;
-                shouldDispose = true;
                 if (_ownsMutex)
                 {
-                    OwnedMutexNames.Remove(_mutexName);
                     _mutex.ReleaseMutex();
                     _ownsMutex = false;
+                    OwnedMutexNames.Remove(_mutexName);
                 }
+
+                _disposed = true;
+                shouldDispose = true;
             }
         }
         finally

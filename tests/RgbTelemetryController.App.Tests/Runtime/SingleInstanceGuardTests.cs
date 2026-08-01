@@ -42,5 +42,24 @@ public sealed class SingleInstanceGuardTests
         replacement!.Dispose();
     }
 
+    [Fact]
+    public void Cross_thread_disposal_is_rejected_without_losing_mutex_ownership()
+    {
+        var mutexName = CreateUniqueMutexName();
+        Assert.True(SingleInstanceGuard.TryAcquire(mutexName, out var guard));
+        Exception? crossThreadException = null;
+
+        var otherThread = new Thread(() => crossThreadException = Record.Exception(guard!.Dispose));
+        otherThread.Start();
+        otherThread.Join();
+
+        var exception = Assert.IsType<InvalidOperationException>(crossThreadException);
+        Assert.Contains("owner thread", exception.Message, StringComparison.OrdinalIgnoreCase);
+
+        guard!.Dispose();
+        Assert.True(SingleInstanceGuard.TryAcquire(mutexName, out var replacement));
+        replacement!.Dispose();
+    }
+
     private static string CreateUniqueMutexName() => $"Local\\RgbTelemetryController.Tests.{Guid.NewGuid():N}";
 }
