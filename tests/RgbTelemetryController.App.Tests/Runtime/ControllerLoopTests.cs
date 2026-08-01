@@ -336,6 +336,36 @@ public sealed class ControllerLoopTests
         Assert.Empty(fixture.Logger.Entries);
     }
 
+    [Fact]
+    public async Task Unrelated_release_cancellation_is_contained_logged_and_requires_reacquisition()
+    {
+        var fixture = ControllerFixture.Create();
+        await fixture.Controller.RunIterationAsync(fixture.Now, CancellationToken.None);
+        using var callerCancellation = new CancellationTokenSource();
+        using var unrelatedCancellation = new CancellationTokenSource();
+        unrelatedCancellation.Cancel();
+        fixture.Lighting.ThrowUnrelatedCancellationNextRelease = true;
+        fixture.Lighting.UnrelatedReleaseCancellationToken = unrelatedCancellation.Token;
+        fixture.Lighting.BeforeCanceledRelease = callerCancellation.Cancel;
+        fixture.Processes.Set("iCUE");
+
+        await fixture.Controller.RunIterationAsync(
+            fixture.Now.AddSeconds(1),
+            callerCancellation.Token);
+
+        Assert.True(callerCancellation.IsCancellationRequested);
+        Assert.False(fixture.Controller.GetStateSnapshot().IsLightingAcquired);
+        var log = Assert.Single(fixture.Logger.Entries);
+        Assert.Equal("lighting-release", log.EventName);
+        Assert.Equal(nameof(OperationCanceledException), log.ErrorType);
+
+        fixture.Processes.Set();
+        await fixture.Controller.RunIterationAsync(fixture.Now.AddSeconds(2), CancellationToken.None);
+
+        Assert.Equal(2, fixture.Lighting.AcquireCount);
+        Assert.Equal(2, fixture.Lighting.Applied.Count);
+    }
+
     private sealed class ControllerFixture
     {
         public static readonly DateTimeOffset FixedNow = new(2026, 8, 1, 12, 0, 0, TimeSpan.Zero);
@@ -523,6 +553,8 @@ public sealed class ControllerLoopTests
         public int ReleaseErrorsRemaining { get; set; }
         public bool IsAcquired { get; private set; }
         public bool CancelNextReleaseWithoutClearing { get; set; }
+        public bool ThrowUnrelatedCancellationNextRelease { get; set; }
+        public CancellationToken UnrelatedReleaseCancellationToken { get; set; }
         public Action? BeforeCanceledRelease { get; set; }
         public Action? AfterApply { get; set; }
         public List<AppliedLighting> Applied { get; } = [];
@@ -573,6 +605,13 @@ public sealed class ControllerLoopTests
                 BeforeCanceledRelease?.Invoke();
                 cancellationToken.ThrowIfCancellationRequested();
                 throw new OperationCanceledException(cancellationToken);
+            }
+
+            if (ThrowUnrelatedCancellationNextRelease)
+            {
+                ThrowUnrelatedCancellationNextRelease = false;
+                BeforeCanceledRelease?.Invoke();
+                throw new OperationCanceledException(UnrelatedReleaseCancellationToken);
             }
 
             IsAcquired = false;

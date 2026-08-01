@@ -323,7 +323,9 @@ public sealed class ControllerLoop
         {
             await _lightingBackend.ReleaseAsync(cancellationToken).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException exception) when (
+            cancellationToken.IsCancellationRequested &&
+            exception.CancellationToken == cancellationToken)
         {
             throw;
         }
