@@ -9,6 +9,8 @@ namespace RgbTelemetryController.App.Tests.Lighting;
 
 public sealed class AuraLightingBackendTests
 {
+    private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(5);
+
     private static readonly LightingDevice[] ExpectedDevices =
     [
         new("Vga 1", 4),
@@ -34,9 +36,9 @@ public sealed class AuraLightingBackendTests
             ArgbChannel.Strip1,
             ArgbChannel.Strip3);
 
-        await backend.AcquireAsync(CancellationToken.None);
-        await backend.EnumerateAsync(CancellationToken.None);
-        await backend.ApplyAsync(frame, mapping, CancellationToken.None);
+        await backend.AcquireAsync(CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+        await backend.EnumerateAsync(CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+        await backend.ApplyAsync(frame, mapping, CancellationToken.None).AsTask().WaitAsync(TestTimeout);
 
         Assert.Equal(new RgbColor(10, 11, 12), fake.SingleColorOf("Vga 1"));
         Assert.Equal(new RgbColor(13, 14, 15), fake.SingleColorOf("Mainboard_Master"));
@@ -52,9 +54,9 @@ public sealed class AuraLightingBackendTests
         var fake = new FakeAuraSdkFacade(ExpectedDevices);
         await using var backend = new AuraLightingBackend(() => fake);
 
-        await backend.AcquireAsync(CancellationToken.None);
-        await backend.EnumerateAsync(CancellationToken.None);
-        await backend.IdentifyAsync(CancellationToken.None);
+        await backend.AcquireAsync(CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+        await backend.EnumerateAsync(CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+        await backend.IdentifyAsync(CancellationToken.None).AsTask().WaitAsync(TestTimeout);
 
         Assert.Equal(RgbColor.Red, fake.SingleColorOf("AddressableStrip 1"));
         Assert.Equal(RgbColor.Green, fake.SingleColorOf("AddressableStrip 2"));
@@ -72,9 +74,9 @@ public sealed class AuraLightingBackendTests
         ]);
         await using var backend = new AuraLightingBackend(() => fake);
 
-        await backend.AcquireAsync(CancellationToken.None);
+        await backend.AcquireAsync(CancellationToken.None).AsTask().WaitAsync(TestTimeout);
         var exception = await Assert.ThrowsAsync<AuraDeviceMismatchException>(
-            () => backend.EnumerateAsync(CancellationToken.None).AsTask());
+            () => backend.EnumerateAsync(CancellationToken.None).AsTask()).WaitAsync(TestTimeout);
 
         Assert.Equal(["AddressableStrip 3"], exception.DeviceNames);
     }
@@ -86,9 +88,9 @@ public sealed class AuraLightingBackendTests
             ExpectedDevices.Select(device => device.Name == "Vga 1" ? device with { LightCount = 0 } : device));
         await using var backend = new AuraLightingBackend(() => fake);
 
-        await backend.AcquireAsync(CancellationToken.None);
+        await backend.AcquireAsync(CancellationToken.None).AsTask().WaitAsync(TestTimeout);
         var exception = await Assert.ThrowsAsync<AuraDeviceMismatchException>(
-            () => backend.EnumerateAsync(CancellationToken.None).AsTask());
+            () => backend.EnumerateAsync(CancellationToken.None).AsTask()).WaitAsync(TestTimeout);
 
         Assert.Equal(["Vga 1"], exception.DeviceNames);
     }
@@ -101,11 +103,11 @@ public sealed class AuraLightingBackendTests
         var frame = new LightingFrame(RgbColor.Red, RgbColor.Green, RgbColor.Blue, RgbColor.Yellow, RgbColor.Black);
         var mapping = new ChannelMapping(ArgbChannel.Strip1, ArgbChannel.Strip2, ArgbChannel.Strip3);
 
-        await backend.AcquireAsync(CancellationToken.None);
-        await backend.EnumerateAsync(CancellationToken.None);
-        await backend.ApplyAsync(frame, mapping, CancellationToken.None);
-        await backend.ReleaseAsync(CancellationToken.None);
-        await backend.DisposeAsync();
+        await backend.AcquireAsync(CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+        await backend.EnumerateAsync(CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+        await backend.ApplyAsync(frame, mapping, CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+        await backend.ReleaseAsync(CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+        await backend.DisposeAsync().AsTask().WaitAsync(TestTimeout);
 
         Assert.NotEmpty(fake.ThreadObservations);
         Assert.Single(fake.ThreadObservations.Select(observation => observation.ThreadId).Distinct());
@@ -118,12 +120,12 @@ public sealed class AuraLightingBackendTests
         var fake = new FakeAuraSdkFacade(ExpectedDevices);
         var backend = new AuraLightingBackend(() => fake);
 
-        await backend.AcquireAsync(CancellationToken.None);
-        await backend.AcquireAsync(CancellationToken.None);
-        await backend.ReleaseAsync(CancellationToken.None);
-        await backend.ReleaseAsync(CancellationToken.None);
-        await backend.DisposeAsync();
-        await backend.DisposeAsync();
+        await backend.AcquireAsync(CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+        await backend.AcquireAsync(CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+        await backend.ReleaseAsync(CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+        await backend.ReleaseAsync(CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+        await backend.DisposeAsync().AsTask().WaitAsync(TestTimeout);
+        await backend.DisposeAsync().AsTask().WaitAsync(TestTimeout);
 
         Assert.Equal(1, fake.AcquireCount);
         Assert.Equal(1, fake.ReleaseCount);
@@ -136,8 +138,8 @@ public sealed class AuraLightingBackendTests
         var fake = new FakeAuraSdkFacade(ExpectedDevices);
         var backend = new AuraLightingBackend(() => fake);
 
-        await backend.AcquireAsync(CancellationToken.None);
-        await backend.DisposeAsync();
+        await backend.AcquireAsync(CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+        await backend.DisposeAsync().AsTask().WaitAsync(TestTimeout);
 
         Assert.Equal(["Acquire", "Release", "Dispose"], fake.Lifecycle);
     }
@@ -150,14 +152,14 @@ public sealed class AuraLightingBackendTests
 
         var observation = await worker.InvokeAsync(
             () => (Environment.CurrentManagedThreadId, Thread.CurrentThread.GetApartmentState()),
-            CancellationToken.None);
-        await worker.DisposeAsync();
+            CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+        await worker.DisposeAsync().AsTask().WaitAsync(TestTimeout);
 
         Assert.NotEqual(callerThreadId, observation.CurrentManagedThreadId);
         Assert.Equal(ApartmentState.STA, observation.Item2);
         await Assert.ThrowsAsync<ObjectDisposedException>(
-            () => worker.InvokeAsync(() => 42, CancellationToken.None).AsTask());
-        await worker.DisposeAsync();
+            () => worker.InvokeAsync(() => 42, CancellationToken.None).AsTask()).WaitAsync(TestTimeout);
+        await worker.DisposeAsync().AsTask().WaitAsync(TestTimeout);
     }
 
     [Fact]
@@ -175,28 +177,28 @@ public sealed class AuraLightingBackendTests
                 {
                     order.Enqueue("first-started");
                     workStarted.Set();
-                    releaseWork.Wait();
+                    WaitOrThrow(releaseWork, nameof(releaseWork));
                     order.Enqueue("first-finished");
                 },
                 CancellationToken.None).AsTask();
-            Assert.True(workStarted.Wait(TimeSpan.FromSeconds(5)));
+            Assert.True(workStarted.Wait(TestTimeout));
             var second = worker.InvokeAsync(() => order.Enqueue("second"), CancellationToken.None).AsTask();
 
             var stopped = worker.StopAsync(() => order.Enqueue("cleanup")).AsTask();
             var rejected = worker.InvokeAsync(() => order.Enqueue("late"), CancellationToken.None).AsTask();
             releaseWork.Set();
 
-            await first.WaitAsync(TimeSpan.FromSeconds(5));
-            await second.WaitAsync(TimeSpan.FromSeconds(5));
-            await stopped.WaitAsync(TimeSpan.FromSeconds(5));
-            await Assert.ThrowsAsync<ObjectDisposedException>(() => rejected);
-            await worker.StopAsync(() => order.Enqueue("duplicate-cleanup"));
+            await first.WaitAsync(TestTimeout);
+            await second.WaitAsync(TestTimeout);
+            await stopped.WaitAsync(TestTimeout);
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => rejected).WaitAsync(TestTimeout);
+            await worker.StopAsync(() => order.Enqueue("duplicate-cleanup")).AsTask().WaitAsync(TestTimeout);
             Assert.Equal(["first-started", "first-finished", "second", "cleanup"], order);
         }
         finally
         {
             releaseWork.Set();
-            await worker.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            await worker.DisposeAsync().AsTask().WaitAsync(TestTimeout);
         }
     }
 
@@ -215,24 +217,24 @@ public sealed class AuraLightingBackendTests
                 () =>
                 {
                     workStarted.Set();
-                    releaseWork.Wait();
+                    WaitOrThrow(releaseWork, nameof(releaseWork));
                 },
                 CancellationToken.None).AsTask();
-            Assert.True(workStarted.Wait(TimeSpan.FromSeconds(5)));
+            Assert.True(workStarted.Wait(TestTimeout));
             var canceled = worker.InvokeAsync(() => queuedWorkRan = true, cancellation.Token).AsTask();
             cancellation.Cancel();
             var stopped = worker.DisposeAsync().AsTask();
             releaseWork.Set();
 
-            await first.WaitAsync(TimeSpan.FromSeconds(5));
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceled);
-            await stopped.WaitAsync(TimeSpan.FromSeconds(5));
+            await first.WaitAsync(TestTimeout);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceled).WaitAsync(TestTimeout);
+            await stopped.WaitAsync(TestTimeout);
             Assert.False(queuedWorkRan);
         }
         finally
         {
             releaseWork.Set();
-            await worker.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            await worker.DisposeAsync().AsTask().WaitAsync(TestTimeout);
         }
     }
 
@@ -246,9 +248,9 @@ public sealed class AuraLightingBackendTests
             CancellationToken.None).AsTask();
         var following = worker.InvokeAsync(() => 42, CancellationToken.None).AsTask();
 
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => failed);
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => failed).WaitAsync(TestTimeout);
         Assert.Equal("work failed", exception.Message);
-        Assert.Equal(42, await following);
+        Assert.Equal(42, await following.WaitAsync(TestTimeout));
     }
 
     [Fact]
@@ -264,10 +266,10 @@ public sealed class AuraLightingBackendTests
                 selfDisposal = worker.DisposeAsync().AsTask();
                 completedInsideWorker = selfDisposal.IsCompleted;
             },
-            CancellationToken.None);
+            CancellationToken.None).AsTask().WaitAsync(TestTimeout);
 
         Assert.False(completedInsideWorker);
-        await Assert.IsAssignableFrom<Task>(selfDisposal);
+        await Assert.IsAssignableFrom<Task>(selfDisposal).WaitAsync(TestTimeout);
     }
 
     [Fact]
@@ -280,27 +282,27 @@ public sealed class AuraLightingBackendTests
             () =>
             {
                 acquireStarted.Set();
-                releaseAcquire.Wait();
+                WaitOrThrow(releaseAcquire, nameof(releaseAcquire));
             });
         var backend = new AuraLightingBackend(() => fake);
 
         try
         {
             var acceptedAcquire = backend.AcquireAsync(CancellationToken.None).AsTask();
-            Assert.True(acquireStarted.Wait(TimeSpan.FromSeconds(5)));
+            Assert.True(acquireStarted.Wait(TestTimeout));
             var disposal = backend.DisposeAsync().AsTask();
             var rejectedAcquire = backend.AcquireAsync(CancellationToken.None).AsTask();
             releaseAcquire.Set();
 
-            await acceptedAcquire.WaitAsync(TimeSpan.FromSeconds(5));
-            await disposal.WaitAsync(TimeSpan.FromSeconds(5));
-            await Assert.ThrowsAsync<ObjectDisposedException>(() => rejectedAcquire);
+            await acceptedAcquire.WaitAsync(TestTimeout);
+            await disposal.WaitAsync(TestTimeout);
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => rejectedAcquire).WaitAsync(TestTimeout);
             Assert.Equal(["Acquire", "Release", "Dispose"], fake.Lifecycle);
         }
         finally
         {
             releaseAcquire.Set();
-            await backend.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            await backend.DisposeAsync().AsTask().WaitAsync(TestTimeout);
         }
     }
 
@@ -323,7 +325,7 @@ public sealed class AuraLightingBackendTests
                     ? () =>
                     {
                         cleanupStarted.Set();
-                        releaseCleanup.Wait();
+                        WaitOrThrow(releaseCleanup, nameof(releaseCleanup));
                     }
                     : null);
         }
@@ -338,34 +340,35 @@ public sealed class AuraLightingBackendTests
                 }
 
                 staleAcquirePaused.Set();
-                releaseStaleAcquire.Wait();
+                WaitOrThrow(releaseStaleAcquire, nameof(releaseStaleAcquire));
             },
             afterAcquireAdmission: admissionAttempted.Set);
 
         try
         {
-            await backend.AcquireAsync(CancellationToken.None);
+            await backend.AcquireAsync(CancellationToken.None).AsTask().WaitAsync(TestTimeout);
             admissionAttempted.Reset();
             Volatile.Write(ref pauseAcquire, true);
-            var staleAcquire = Task.Run(async () => await backend.AcquireAsync(CancellationToken.None));
-            Assert.True(staleAcquirePaused.Wait(TimeSpan.FromSeconds(5)));
+            var staleAcquire = Task.Run(
+                async () => await backend.AcquireAsync(CancellationToken.None).AsTask().WaitAsync(TestTimeout));
+            Assert.True(staleAcquirePaused.Wait(TestTimeout));
 
             var disposal = backend.DisposeAsync().AsTask();
-            Assert.True(cleanupStarted.Wait(TimeSpan.FromSeconds(5)));
+            Assert.True(cleanupStarted.Wait(TestTimeout));
             releaseStaleAcquire.Set();
-            Assert.True(admissionAttempted.Wait(TimeSpan.FromSeconds(5)));
+            Assert.True(admissionAttempted.Wait(TestTimeout));
             releaseCleanup.Set();
 
             await Assert.ThrowsAsync<ObjectDisposedException>(
-                () => staleAcquire.WaitAsync(TimeSpan.FromSeconds(5)));
-            await disposal.WaitAsync(TimeSpan.FromSeconds(5));
+                () => staleAcquire.WaitAsync(TestTimeout)).WaitAsync(TestTimeout);
+            await disposal.WaitAsync(TestTimeout);
             Assert.Equal(1, Volatile.Read(ref facadesCreated));
         }
         finally
         {
             releaseStaleAcquire.Set();
             releaseCleanup.Set();
-            await backend.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            await backend.DisposeAsync().AsTask().WaitAsync(TestTimeout);
         }
     }
 
@@ -396,21 +399,29 @@ public sealed class AuraLightingBackendTests
                     throw new InvalidOperationException("sdk release failed");
                 }
             });
-        await worker.InvokeAsync(facade.Acquire, CancellationToken.None);
-        _ = await worker.InvokeAsync(facade.Enumerate, CancellationToken.None);
+        await worker.InvokeAsync(facade.Acquire, CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+        _ = await worker.InvokeAsync(facade.Enumerate, CancellationToken.None).AsTask().WaitAsync(TestTimeout);
         releaseAttempts.Clear();
 
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(
-            () => worker.InvokeAsync(facade.Release, CancellationToken.None).AsTask());
+            () => worker.InvokeAsync(facade.Release, CancellationToken.None).AsTask()).WaitAsync(TestTimeout);
 
         Assert.Equal("child release failed", exception.Message);
         Assert.Equal(1, sdk.ReleaseControlCount);
         Assert.All(devices, device => Assert.Contains(device, releaseAttempts));
         Assert.Contains(collection, releaseAttempts);
         Assert.Contains(sdk, releaseAttempts);
-        await worker.InvokeAsync(facade.Release, CancellationToken.None);
-        await worker.InvokeAsync(facade.Dispose, CancellationToken.None);
+        await worker.InvokeAsync(facade.Release, CancellationToken.None).AsTask().WaitAsync(TestTimeout);
+        await worker.InvokeAsync(facade.Dispose, CancellationToken.None).AsTask().WaitAsync(TestTimeout);
         Assert.Equal(1, sdk.ReleaseControlCount);
+    }
+
+    private static void WaitOrThrow(ManualResetEventSlim signal, string signalName)
+    {
+        if (!signal.Wait(TestTimeout))
+        {
+            throw new TimeoutException($"Timed out waiting for test signal '{signalName}'.");
+        }
     }
 
     private sealed class FakeAuraSdkFacade(
