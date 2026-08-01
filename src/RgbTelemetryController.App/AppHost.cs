@@ -2,6 +2,7 @@ using System.Runtime.ExceptionServices;
 using RgbTelemetryController.App.Configuration;
 using RgbTelemetryController.App.Infrastructure;
 using RgbTelemetryController.App.Lighting;
+using RgbTelemetryController.App.Lighting.Smbus;
 using RgbTelemetryController.App.Runtime;
 using RgbTelemetryController.App.Sensors;
 using RgbTelemetryController.App.Tray;
@@ -91,7 +92,7 @@ public sealed class AppHost : IAsyncDisposable
         {
             var config = LoadConfigurationForBootstrap(configStore);
             telemetrySource = new LibreHardwareTelemetrySource();
-            lightingBackend = new AuraLightingBackend();
+            lightingBackend = new DirectLightingBackend(PawnIoSmbusTransport.Open);
             var notifier = new WinFormsRuntimeNotifier(uiContext);
             var dependencies = new ProductionDependencies(
                 configStore,
