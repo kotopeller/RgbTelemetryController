@@ -331,10 +331,8 @@ public sealed class ControllerLoop
         {
             LogError("lighting-release", exception);
         }
-        finally
-        {
-            SetLightingAcquired(false);
-        }
+
+        SetLightingAcquired(false);
     }
 
     private void SetLightingAcquired(bool acquired)

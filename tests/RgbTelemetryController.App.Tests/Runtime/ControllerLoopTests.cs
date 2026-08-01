@@ -316,6 +316,26 @@ public sealed class ControllerLoopTests
         Assert.True(fixture.Controller.GetStateSnapshot().IsLightingAcquired);
     }
 
+    [Fact]
+    public async Task Canceled_release_preserves_ownership_so_shutdown_retries_without_cancellation()
+    {
+        var timeProvider = new ManualTimeProvider(ControllerFixture.FixedNow);
+        var fixture = ControllerFixture.Create(timeProvider: timeProvider);
+        using var cancellation = new CancellationTokenSource();
+        fixture.Lighting.CancelNextReleaseWithoutClearing = true;
+        fixture.Lighting.BeforeCanceledRelease = cancellation.Cancel;
+
+        var run = fixture.Controller.RunAsync(cancellation.Token);
+        fixture.Processes.Set("iCUE");
+        timeProvider.Advance(TimeSpan.FromSeconds(1));
+        await run;
+
+        Assert.Equal(2, fixture.Lighting.ReleaseCount);
+        Assert.False(fixture.Lighting.IsAcquired);
+        Assert.False(fixture.Controller.GetStateSnapshot().IsLightingAcquired);
+        Assert.Empty(fixture.Logger.Entries);
+    }
+
     private sealed class ControllerFixture
     {
         public static readonly DateTimeOffset FixedNow = new(2026, 8, 1, 12, 0, 0, TimeSpan.Zero);
@@ -502,6 +522,8 @@ public sealed class ControllerLoopTests
         public int AcquireErrorsRemaining { get; set; }
         public int ReleaseErrorsRemaining { get; set; }
         public bool IsAcquired { get; private set; }
+        public bool CancelNextReleaseWithoutClearing { get; set; }
+        public Action? BeforeCanceledRelease { get; set; }
         public Action? AfterApply { get; set; }
         public List<AppliedLighting> Applied { get; } = [];
         public Task ApplyStarted => _applyStarted?.Task ?? Task.CompletedTask;
@@ -545,6 +567,14 @@ public sealed class ControllerLoopTests
         public ValueTask ReleaseAsync(CancellationToken cancellationToken)
         {
             ReleaseCount++;
+            if (CancelNextReleaseWithoutClearing)
+            {
+                CancelNextReleaseWithoutClearing = false;
+                BeforeCanceledRelease?.Invoke();
+                cancellationToken.ThrowIfCancellationRequested();
+                throw new OperationCanceledException(cancellationToken);
+            }
+
             IsAcquired = false;
             if (ReleaseErrorsRemaining > 0)
             {
