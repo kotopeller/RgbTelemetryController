@@ -43,6 +43,26 @@ public sealed class EneControllerTests
 
         controller.WriteColors(0x8000, [new RgbColor(1, 2, 3), new RgbColor(4, 5, 6)]);
 
+        // Verify register selections: for base 0x8000 with two colors, expect selections for 0x8000-0x8005
+        var selections = bus.Writes.Where(write => write.Register != 0x03).ToArray();
+        var expectedSelections = new[]
+        {
+            (Address, (byte)0x00, (byte)0x80), // 0x8000 high
+            (Address, (byte)0x01, (byte)0x00), // 0x8000 low
+            (Address, (byte)0x00, (byte)0x80), // 0x8001 high
+            (Address, (byte)0x01, (byte)0x01), // 0x8001 low
+            (Address, (byte)0x00, (byte)0x80), // 0x8002 high
+            (Address, (byte)0x01, (byte)0x02), // 0x8002 low
+            (Address, (byte)0x00, (byte)0x80), // 0x8003 high
+            (Address, (byte)0x01, (byte)0x03), // 0x8003 low
+            (Address, (byte)0x00, (byte)0x80), // 0x8004 high
+            (Address, (byte)0x01, (byte)0x04), // 0x8004 low
+            (Address, (byte)0x00, (byte)0x80), // 0x8005 high
+            (Address, (byte)0x01, (byte)0x05), // 0x8005 low
+        };
+        Assert.Equal(expectedSelections, selections);
+
+        // Verify data values: should be 1,2,3,4,5,6 written to data port
         var data = bus.Writes.Where(write => write.Register == 0x03).Select(write => write.Value).ToArray();
         Assert.Equal<byte[]>([1, 2, 3, 4, 5, 6], data);
     }
@@ -56,9 +76,24 @@ public sealed class EneControllerTests
         controller.EnableDirectMode();
         controller.Commit();
 
-        var selections = bus.Writes.Where(write => write.Register != 0x03).ToArray();
-        Assert.Contains(((byte)Address, (byte)0x00, (byte)0x80), selections);
-        Assert.Contains(((byte)Address, (byte)0x01, (byte)0x20), selections);
-        Assert.Contains(((byte)Address, (byte)0x01, (byte)0xA0), selections);
+        // Verify the full ordered sequence:
+        // EnableDirectMode writes 0x01 to register 0x8020:
+        //   - Select high: (Address, 0x00, 0x80)
+        //   - Select low: (Address, 0x01, 0x20)
+        //   - Write data: (Address, 0x03, 0x01)
+        // Commit writes 0x01 to register 0x80A0:
+        //   - Select high: (Address, 0x00, 0x80)
+        //   - Select low: (Address, 0x01, 0xA0)
+        //   - Write data: (Address, 0x03, 0x01)
+        var expectedWrites = new[]
+        {
+            (Address, (byte)0x00, (byte)0x80), // DirectMode select high
+            (Address, (byte)0x01, (byte)0x20), // DirectMode select low
+            (Address, (byte)0x03, (byte)0x01), // DirectMode write value
+            (Address, (byte)0x00, (byte)0x80), // Apply select high
+            (Address, (byte)0x01, (byte)0xA0), // Apply select low
+            (Address, (byte)0x03, (byte)0x01), // Apply write value
+        };
+        Assert.Equal(expectedWrites, bus.Writes);
     }
 }
