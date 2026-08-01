@@ -20,8 +20,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <PlatformTarget>x64</PlatformTarget>
     <ApplicationIcon>app.ico</ApplicationIcon>
-    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
-    <SelfContained>true</SelfContained>
+    <!-- The runtime is bundled by the publish command, not by every build:
+         as project properties these copied ~120 MB into each bin flavour. -->
   </PropertyGroup>
 
 </Project>
