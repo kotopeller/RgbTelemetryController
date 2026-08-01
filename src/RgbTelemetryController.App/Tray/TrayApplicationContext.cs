@@ -75,7 +75,7 @@ public sealed class TrayApplicationContext : ApplicationContext, IAppTrayLifetim
         _notifyIcon = new NotifyIcon
         {
             ContextMenuStrip = menu,
-            Icon = SystemIcons.Application,
+            Icon = LoadTrayIcon(),
             Text = TrayTooltip.Format(_controller.GetStateSnapshot()),
             Visible = true
         };
@@ -133,6 +133,14 @@ public sealed class TrayApplicationContext : ApplicationContext, IAppTrayLifetim
         _notifyIcon.BalloonTipText = message;
         _notifyIcon.BalloonTipIcon = ToolTipIcon.Info;
         _notifyIcon.ShowBalloonTip(5000);
+    }
+
+    // Picks the size the notification area actually asks for, so the ring stays crisp at 16 px.
+    private static Icon LoadTrayIcon()
+    {
+        using var stream = typeof(TrayApplicationContext).Assembly
+            .GetManifestResourceStream("RgbTelemetryController.App.app.ico");
+        return stream is null ? SystemIcons.Application : new Icon(stream, SystemInformation.SmallIconSize);
     }
 
     private ToolStripMenuItem CreateModeItem(string text, OperatingMode mode)
