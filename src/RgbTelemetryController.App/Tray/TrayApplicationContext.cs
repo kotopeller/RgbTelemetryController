@@ -17,9 +17,28 @@ public sealed class ExplorerLogFileLauncher : ILogFileLauncher
         Process.Start(new ProcessStartInfo
         {
             FileName = "explorer.exe",
-            Arguments = $"/select,\"{Path.GetFullPath(logFilePath)}\"",
+            Arguments = ResolveExplorerArguments(logFilePath),
             UseShellExecute = true
         });
+    }
+
+    // Nothing is written until the first error, and /select on a missing path drops
+    // Explorer into an unrelated default folder, so fall back to the closest real one.
+    internal static string ResolveExplorerArguments(string logFilePath)
+    {
+        var fullPath = Path.GetFullPath(logFilePath);
+        if (File.Exists(fullPath))
+        {
+            return $"/select,\"{fullPath}\"";
+        }
+
+        var directory = Path.GetDirectoryName(fullPath);
+        while (!string.IsNullOrEmpty(directory) && !Directory.Exists(directory))
+        {
+            directory = Path.GetDirectoryName(directory);
+        }
+
+        return $"\"{(string.IsNullOrEmpty(directory) ? Path.GetPathRoot(fullPath) ?? fullPath : directory)}\"";
     }
 }
 
