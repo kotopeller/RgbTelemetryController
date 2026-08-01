@@ -23,7 +23,9 @@ public sealed class SmbusAddressGuardTests
     [InlineData(0x40)]
     [InlineData(0x4E)]
     [InlineData(0x4F)]
+    [InlineData(0x58)] // boundary: first address above SPD ban
     [InlineData(0x67)]
+    [InlineData(0x7F)] // boundary: top of 7-bit range
     public void Lighting_controller_addresses_are_allowed(byte address)
     {
         SmbusAddressGuard.ThrowIfForbidden(address);
