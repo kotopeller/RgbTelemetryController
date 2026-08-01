@@ -1,4 +1,5 @@
 using RgbTelemetryController.Core.Color;
+using RgbTelemetryController.Core.Configuration;
 
 namespace RgbTelemetryController.Core.Telemetry;
 
@@ -26,6 +27,15 @@ public sealed class TelemetryColorPolicy
 
     public static TelemetryColorPolicy CreateDefault() =>
         new(new PiecewiseGradient(DefaultGradients.Temperature), new PiecewiseGradient(DefaultGradients.Load));
+
+    public static TelemetryColorPolicy Create(ControllerConfig config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        config.Validate();
+        return new(
+            new PiecewiseGradient(config.TemperatureGradient),
+            new PiecewiseGradient(config.LoadGradient));
+    }
 
     public MetricColors Map(TrackedTelemetry tracked) =>
         new(MapSystemTemperature(tracked.CpuPackage, tracked.GpuCore), MapLoad(tracked.CpuLoad), MapLoad(tracked.GpuLoad));

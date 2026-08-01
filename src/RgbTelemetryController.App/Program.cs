@@ -1,16 +1,36 @@
+using RgbTelemetryController.App.Runtime;
+
 namespace RgbTelemetryController.App;
 
-static class Program
+internal static class Program
 {
-    /// <summary>
-    ///  The main entry point for the application.
-    /// </summary>
     [STAThread]
-    static void Main()
+    private static void Main()
     {
-        // To customize application configuration such as set high DPI settings or default font,
-        // see https://aka.ms/applicationconfiguration.
         ApplicationConfiguration.Initialize();
-        Application.Run();
+        SynchronizationContext.SetSynchronizationContext(
+            new WindowsFormsSynchronizationContext());
+
+        if (!SingleInstanceGuard.TryAcquire(out var instance) || instance is null)
+        {
+            return;
+        }
+
+        using (instance)
+        {
+            AppHost? host = null;
+            try
+            {
+                host = AppHost.CreateProduction();
+                host.Start();
+                Application.Run(host.TrayContext);
+            }
+            finally
+            {
+                // AppHost is the sole cleanup owner. The tray Exit path may have
+                // already requested this same idempotent disposal operation.
+                host?.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            }
+        }
     }
 }

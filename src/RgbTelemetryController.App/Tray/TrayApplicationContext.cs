@@ -23,7 +23,7 @@ public sealed class ExplorerLogFileLauncher : ILogFileLauncher
     }
 }
 
-public sealed class TrayApplicationContext : ApplicationContext
+public sealed class TrayApplicationContext : ApplicationContext, IAppTrayLifetime, ITrayNotificationSink
 {
     private readonly TrayCommandModel _commands;
     private readonly ControllerLoop _controller;
@@ -33,15 +33,19 @@ public sealed class TrayApplicationContext : ApplicationContext
     private readonly string _logFilePath;
     private readonly IAsyncDisposable _cleanup;
     private readonly CancellationTokenSource _lifetime = new();
+    private readonly object _shutdownGate = new();
     private readonly NotifyIcon _notifyIcon;
     private readonly ToolStripMenuItem _dynamicItem;
     private readonly ToolStripMenuItem _interiorItem;
     private readonly ToolStripMenuItem _allOffItem;
     private readonly System.Windows.Forms.Timer _tooltipTimer;
     private Task? _loopTask;
+    private Task? _stopTask;
     private bool _notifiedUnconfigured;
     private bool _exiting;
     private bool _traySurfaceDisposed;
+    private int _disposeStarted;
+    private int _startScheduled;
 
     public TrayApplicationContext(
         TrayCommandModel commands,
@@ -98,16 +102,41 @@ public sealed class TrayApplicationContext : ApplicationContext
         StartLoopIfConfigured();
     }
 
+    internal void ScheduleStart()
+    {
+        if (Interlocked.Exchange(ref _startScheduled, 1) != 0)
+        {
+            throw new InvalidOperationException("Tray startup has already been scheduled.");
+        }
+
+        Application.Idle += OnApplicationIdle;
+    }
+
     protected override void Dispose(bool disposing)
     {
-        if (disposing)
+        if (disposing && Interlocked.Exchange(ref _disposeStarted, 1) == 0)
         {
-            _lifetime.Cancel();
-            DisposeTraySurface();
-            _lifetime.Dispose();
+            _ = StopAsync();
         }
 
         base.Dispose(disposing);
+    }
+
+    Task IAppTrayLifetime.StopAsync() => StopAsync();
+
+    void ITrayNotificationSink.ShowNotification(string key, string message)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(key);
+        ArgumentException.ThrowIfNullOrWhiteSpace(message);
+        if (_traySurfaceDisposed)
+        {
+            return;
+        }
+
+        _notifyIcon.BalloonTipTitle = "RGB Telemetry Controller";
+        _notifyIcon.BalloonTipText = message;
+        _notifyIcon.BalloonTipIcon = ToolTipIcon.Info;
+        _notifyIcon.ShowBalloonTip(5000);
     }
 
     private ToolStripMenuItem CreateModeItem(string text, OperatingMode mode)
@@ -200,6 +229,12 @@ public sealed class TrayApplicationContext : ApplicationContext
         }
     }
 
+    private async void OnApplicationIdle(object? sender, EventArgs e)
+    {
+        Application.Idle -= OnApplicationIdle;
+        await ExecuteUiCommandAsync(StartAsync);
+    }
+
     private async Task ExecuteUiCommandAsync(Func<Task> command)
     {
         try
@@ -223,32 +258,44 @@ public sealed class TrayApplicationContext : ApplicationContext
         }
 
         _exiting = true;
-        _lifetime.Cancel();
         try
         {
-            try
+            await _cleanup.DisposeAsync();
+        }
+        finally
+        {
+            ExitThread();
+        }
+    }
+
+    private Task StopAsync()
+    {
+        lock (_shutdownGate)
+        {
+            if (_stopTask is null)
             {
-                if (_loopTask is not null)
-                {
-                    await _loopTask;
-                }
+                Application.Idle -= OnApplicationIdle;
+                _lifetime.Cancel();
+                DisposeTraySurface();
+                _stopTask = CompleteStopAsync(_loopTask);
             }
-            finally
+
+            return _stopTask;
+        }
+    }
+
+    private async Task CompleteStopAsync(Task? loopTask)
+    {
+        try
+        {
+            if (loopTask is not null)
             {
-                await _controller.ShutdownAsync();
+                await loopTask.ConfigureAwait(false);
             }
         }
         finally
         {
-            try
-            {
-                await _cleanup.DisposeAsync();
-            }
-            finally
-            {
-                DisposeTraySurface();
-                ExitThread();
-            }
+            _lifetime.Dispose();
         }
     }
 
