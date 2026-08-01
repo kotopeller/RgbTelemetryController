@@ -17,7 +17,7 @@ public sealed class DeploymentScriptSafetyTests
         Assert.Contains("[System.IO.Directory]::Move($installDir, $backupDir)", script, StringComparison.Ordinal);
         Assert.DoesNotContain("Move-Item -LiteralPath", script, StringComparison.Ordinal);
         Assert.Contains("Set-Content -LiteralPath $stagingMarker", script, StringComparison.Ordinal);
-        Assert.Empty(ScriptSafetyAnalyzer.FindUnsafeDeploymentSequences(script));
+        Assert.Empty(AnalyzeInstall(script));
     }
 
     [Fact]
@@ -27,7 +27,7 @@ public sealed class DeploymentScriptSafetyTests
 
         Assert.Contains("function Assert-OwnedInstall", script, StringComparison.Ordinal);
         Assert.Contains("$markerContent -cne $InstallMarkerContent", script, StringComparison.Ordinal);
-        Assert.Empty(ScriptSafetyAnalyzer.FindUnsafeDeploymentSequences(script));
+        Assert.Empty(AnalyzeUninstall(script));
     }
 
     [Fact]
@@ -42,7 +42,7 @@ public sealed class DeploymentScriptSafetyTests
         var auditEnd = script.IndexOf('\n', auditStart);
         var mutated = script.Remove(auditStart, auditEnd - auditStart + 1);
 
-        Assert.NotEmpty(ScriptSafetyAnalyzer.FindUnsafeDeploymentSequences(mutated));
+        Assert.NotEmpty(AnalyzeInstall(mutated));
     }
 
     [Fact]
@@ -57,7 +57,135 @@ public sealed class DeploymentScriptSafetyTests
         var auditEnd = script.IndexOf('\n', auditStart);
         var mutated = script[..auditStart] + "Assert-NoReparseTree -Path $backupDir -TrustedRoot $localAppDataPath" + script[auditEnd..];
 
-        Assert.NotEmpty(ScriptSafetyAnalyzer.FindUnsafeDeploymentSequences(mutated));
+        Assert.NotEmpty(AnalyzeInstall(mutated));
+    }
+
+    [Fact]
+    public void Static_safety_analyzer_detects_a_wrong_move_flag()
+    {
+        var script = ReadRepositoryFile("scripts", "install.ps1");
+        var moveIndex = script.IndexOf("[System.IO.Directory]::Move($stagingDir, $installDir)", StringComparison.Ordinal);
+        Assert.True(moveIndex >= 0, "The staging deployment move is required for this mutation test.");
+
+        var mutated = ReplaceFirstAfter(script, "$stagingMoved = $true", "$backupMoved = $true", moveIndex);
+
+        Assert.NotEmpty(AnalyzeInstall(mutated));
+    }
+
+    [Fact]
+    public void Static_safety_analyzer_rejects_a_self_consistent_unrecognized_transition()
+    {
+        var script = NormalizeNewLines(ReadRepositoryFile("scripts", "install.ps1"));
+        var moveIndex = script.IndexOf("[System.IO.Directory]::Move($stagingDir, $installDir)", StringComparison.Ordinal);
+        Assert.True(moveIndex >= 0, "The staging deployment move is required for this mutation test.");
+
+        var sequenceStart = script.LastIndexOf("Assert-NoReparseTree -Path $stagingDir", moveIndex, StringComparison.Ordinal);
+        var destinationAuditStart = script.IndexOf("Assert-NoReparseTree -Path $installDir", moveIndex, StringComparison.Ordinal);
+        Assert.True(sequenceStart >= 0 && destinationAuditStart >= 0, "The audited staging transition is required for this mutation test.");
+
+        var sequenceEnd = FindLineEnd(script, destinationAuditStart);
+        var sequence = script[sequenceStart..sequenceEnd];
+        var selfConsistentUnknownTransition = sequence
+            .Replace("$stagingDir", "$backupDir", StringComparison.Ordinal)
+            .Replace("$installDir", "$stagingDir", StringComparison.Ordinal)
+            .Replace("$stagingMoved", "$backupMoved", StringComparison.Ordinal);
+        var mutated = script[..sequenceStart] + selfConsistentUnknownTransition + script[sequenceEnd..];
+
+        Assert.NotEmpty(AnalyzeInstall(mutated));
+    }
+
+    [Fact]
+    public void Static_safety_analyzer_rejects_an_unknown_recursive_remove_operand()
+    {
+        var script = ReadRepositoryFile("scripts", "install.ps1");
+        var mutated = ReplaceFirst(
+            script,
+            "Remove-Item -LiteralPath $backupDir -Recurse -Force",
+            "Remove-Item -LiteralPath $unknownDir -Recurse -Force");
+
+        Assert.NotEmpty(AnalyzeInstall(mutated));
+    }
+
+    [Fact]
+    public void Static_safety_analyzer_rejects_an_extra_allowed_transition()
+    {
+        var script = NormalizeNewLines(ReadRepositoryFile("scripts", "install.ps1"));
+        var moveIndex = script.IndexOf("[System.IO.Directory]::Move($stagingDir, $installDir)", StringComparison.Ordinal);
+        Assert.True(moveIndex >= 0, "The staging deployment move is required for this mutation test.");
+
+        var sequenceStart = script.LastIndexOf("Assert-NoReparseTree -Path $stagingDir", moveIndex, StringComparison.Ordinal);
+        var destinationAuditStart = script.IndexOf("Assert-NoReparseTree -Path $installDir", moveIndex, StringComparison.Ordinal);
+        Assert.True(sequenceStart >= 0 && destinationAuditStart >= 0, "The audited staging transition is required for this mutation test.");
+
+        var sequenceEnd = FindLineEnd(script, destinationAuditStart);
+        var sequence = script[sequenceStart..sequenceEnd];
+        var mutated = script.Insert(sequenceEnd, $"{Environment.NewLine}{sequence}");
+
+        Assert.NotEmpty(AnalyzeInstall(mutated));
+    }
+
+    [Fact]
+    public void Static_safety_analyzer_rejects_backup_substitution_for_staging_creation()
+    {
+        var script = ReadRepositoryFile("scripts", "install.ps1");
+        var creation = "New-Item -ItemType Directory -Path $stagingDir | Out-Null";
+        var creationIndex = script.IndexOf(creation, StringComparison.Ordinal);
+        Assert.True(creationIndex >= 0, "The staging directory creation is required for this mutation test.");
+
+        var mutated = ReplaceFirstAfter(script, creation, "New-Item -ItemType Directory -Path $backupDir | Out-Null", creationIndex);
+        mutated = ReplaceFirstAfter(
+            mutated,
+            "Assert-NoReparseTree -Path $stagingDir -TrustedRoot $localAppDataPath",
+            "Assert-NoReparseTree -Path $backupDir -TrustedRoot $localAppDataPath",
+            creationIndex);
+
+        Assert.NotEmpty(AnalyzeInstall(mutated));
+    }
+
+    [Fact]
+    public void Static_safety_analyzer_rejects_move_item_directory_deployment()
+    {
+        var script = ReadRepositoryFile("scripts", "install.ps1");
+        var mutated = ReplaceFirst(
+            script,
+            "[System.IO.Directory]::Move($stagingDir, $installDir)",
+            "Move-Item -LiteralPath $stagingDir -Destination $installDir");
+
+        Assert.NotEmpty(AnalyzeInstall(mutated));
+    }
+
+    [Fact]
+    public void Static_safety_analyzer_rejects_an_extra_noncanonical_directory_move()
+    {
+        var script = ReadRepositoryFile("scripts", "install.ps1");
+        var mutated = script + Environment.NewLine + "[IO.Directory]::Move($stagingDir, $installDir)";
+
+        Assert.NotEmpty(AnalyzeInstall(mutated));
+    }
+
+    private static IReadOnlyList<string> AnalyzeInstall(string script) =>
+        DeploymentScriptSafetyAnalyzer.FindUnsafeDeploymentSequences(script, DeploymentScriptKind.Install);
+
+    private static IReadOnlyList<string> AnalyzeUninstall(string script) =>
+        DeploymentScriptSafetyAnalyzer.FindUnsafeDeploymentSequences(script, DeploymentScriptKind.Uninstall);
+
+    private static string NormalizeNewLines(string value) =>
+        value.Replace("\r\n", "\n", StringComparison.Ordinal);
+
+    private static int FindLineEnd(string value, int startIndex)
+    {
+        var lineEnd = value.IndexOf('\n', startIndex);
+        return lineEnd >= 0 ? lineEnd : value.Length;
+    }
+
+    private static string ReplaceFirst(string value, string oldValue, string newValue) =>
+        ReplaceFirstAfter(value, oldValue, newValue, 0);
+
+    private static string ReplaceFirstAfter(string value, string oldValue, string newValue, int startIndex)
+    {
+        var replacementIndex = value.IndexOf(oldValue, startIndex, StringComparison.Ordinal);
+        Assert.True(replacementIndex >= 0, $"Expected mutation target was not found: {oldValue}");
+        return value[..replacementIndex] + newValue + value[(replacementIndex + oldValue.Length)..];
     }
 
     private static string ReadRepositoryFile(params string[] pathSegments)
@@ -74,104 +202,4 @@ public sealed class DeploymentScriptSafetyTests
         throw new FileNotFoundException($"Could not find {Path.Combine(pathSegments)} from the test output directory.");
     }
 
-    private static class ScriptSafetyAnalyzer
-    {
-        public static IReadOnlyList<string> FindUnsafeDeploymentSequences(string script)
-        {
-            var lines = script.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
-            var findings = new List<string>();
-
-            for (var index = 0; index < lines.Length; index++)
-            {
-                var line = lines[index].Trim();
-                if (line.StartsWith("New-Item -ItemType Directory -Path $stagingDir", StringComparison.Ordinal) &&
-                    !NextStatement(lines, index).StartsWith("Assert-NoReparseTree -Path $stagingDir ", StringComparison.Ordinal))
-                {
-                    findings.Add($"Line {index + 1}: staging creation is not immediately followed by its audit.");
-                }
-
-                if (TryParseDirectoryMove(line, out var source, out var destination) &&
-                    (!PreviousStatement(lines, index, 2).StartsWith($"Assert-NoReparseTree -Path {source} ", StringComparison.Ordinal) ||
-                     !PreviousStatement(lines, index).StartsWith($"Assert-NoReparseTree -Path {destination} ", StringComparison.Ordinal) ||
-                     !NextStatement(lines, index).EndsWith("Moved = $true", StringComparison.Ordinal) ||
-                     !NextStatement(lines, index, 2).StartsWith($"Assert-NoReparseTree -Path {destination} ", StringComparison.Ordinal)))
-                {
-                    findings.Add($"Line {index + 1}: directory move operands, flag, and destination audit are not ordered safely.");
-                }
-
-                if ((line.Contains("Copy-Item", StringComparison.Ordinal) || line.StartsWith("Remove-Item ", StringComparison.Ordinal)) &&
-                    ExtractPathOperand(line) is { } path &&
-                    !PreviousStatement(lines, index).StartsWith($"Assert-NoReparseTree -Path {path} ", StringComparison.Ordinal))
-                {
-                    findings.Add($"Line {index + 1}: recursive operation is not immediately preceded by a matching audit.");
-                }
-            }
-
-            return findings;
-        }
-
-        private static bool TryParseDirectoryMove(string line, out string source, out string destination)
-        {
-            const string prefix = "[System.IO.Directory]::Move(";
-            source = string.Empty;
-            destination = string.Empty;
-            if (!line.StartsWith(prefix, StringComparison.Ordinal) || !line.EndsWith(")", StringComparison.Ordinal))
-            {
-                return false;
-            }
-
-            var operands = line[prefix.Length..^1].Split(", ", StringSplitOptions.None);
-            if (operands.Length != 2)
-            {
-                return false;
-            }
-
-            source = operands[0];
-            destination = operands[1];
-            return true;
-        }
-
-        private static string? ExtractPathOperand(string line)
-        {
-            foreach (var candidate in new[] { "$stagingDir", "$backupDir", "$installDir", "$settingsDir" })
-            {
-                if (line.Contains(candidate, StringComparison.Ordinal))
-                {
-                    return candidate;
-                }
-            }
-
-            return null;
-        }
-
-        private static string PreviousStatement(string[] lines, int index, int ordinal = 1)
-        {
-            var found = 0;
-            for (var current = index - 1; current >= 0; current--)
-            {
-                var line = lines[current].Trim();
-                if (line.Length > 0 && !line.StartsWith("#", StringComparison.Ordinal) && ++found == ordinal)
-                {
-                    return line;
-                }
-            }
-
-            return string.Empty;
-        }
-
-        private static string NextStatement(string[] lines, int index, int ordinal = 1)
-        {
-            var found = 0;
-            for (var current = index + 1; current < lines.Length; current++)
-            {
-                var line = lines[current].Trim();
-                if (line.Length > 0 && !line.StartsWith("#", StringComparison.Ordinal) && ++found == ordinal)
-                {
-                    return line;
-                }
-            }
-
-            return string.Empty;
-        }
-    }
 }
