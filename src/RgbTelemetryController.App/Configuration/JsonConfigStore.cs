@@ -5,7 +5,14 @@ using RgbTelemetryController.Core.Configuration;
 
 namespace RgbTelemetryController.App.Configuration;
 
-public sealed class JsonConfigStore
+public interface IControllerConfigStore
+{
+    Task<ControllerConfig> LoadOrCreateAsync(CancellationToken cancellationToken);
+
+    Task SaveAsync(ControllerConfig config, CancellationToken cancellationToken);
+}
+
+public sealed class JsonConfigStore : IControllerConfigStore
 {
     private const string ConfigFileName = "config.json";
     private readonly string _configPath;

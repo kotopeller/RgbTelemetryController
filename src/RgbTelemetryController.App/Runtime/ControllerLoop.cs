@@ -33,7 +33,7 @@ public sealed class ControllerLoop
     private readonly ConflictDetector _conflictDetector;
     private readonly IHardwareTelemetrySource _telemetrySource;
     private readonly ILightingBackend _lightingBackend;
-    private readonly ControllerConfig _config;
+    private ControllerConfig _config;
     private readonly TelemetryColorPolicy _colorPolicy;
     private readonly IRuntimeNotifier _notifier;
     private readonly ISanitizedAppLogger _logger;
@@ -103,6 +103,50 @@ public sealed class ControllerLoop
             _iterationGate.Release();
         }
     }
+
+    public async ValueTask<bool> IdentifyChannelsAsync(
+        Func<CancellationToken, ValueTask<ChannelMapping?>> showDialogAsync,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(showDialogAsync);
+
+        await _iterationGate.WaitAsync(cancellationToken);
+        var lightingReady = false;
+        try
+        {
+            lightingReady = await EnsureLightingAcquiredAsync(cancellationToken);
+            if (!lightingReady)
+            {
+                return false;
+            }
+
+            await _lightingBackend.IdentifyAsync(cancellationToken);
+            var mapping = await showDialogAsync(cancellationToken);
+            if (mapping is null)
+            {
+                return false;
+            }
+
+            _config = _config with { Channels = mapping };
+            return true;
+        }
+        finally
+        {
+            try
+            {
+                if (lightingReady)
+                {
+                    await RestoreAfterIdentificationAsync();
+                }
+            }
+            finally
+            {
+                _iterationGate.Release();
+            }
+        }
+    }
+
+    public ValueTask ShutdownAsync() => ReleaseForShutdownAsync();
 
     public async ValueTask RunIterationAsync(DateTimeOffset timestamp, CancellationToken cancellationToken)
     {
@@ -315,6 +359,17 @@ public sealed class ControllerLoop
         {
             _iterationGate.Release();
         }
+    }
+
+    private async ValueTask RestoreAfterIdentificationAsync()
+    {
+        if (_config.Channels is null)
+        {
+            await ReleaseLightingAsync(CancellationToken.None).ConfigureAwait(false);
+            return;
+        }
+
+        await RunIterationCoreAsync(_timeProvider.GetUtcNow(), CancellationToken.None).ConfigureAwait(false);
     }
 
     private async ValueTask ReleaseLightingAsync(CancellationToken cancellationToken)

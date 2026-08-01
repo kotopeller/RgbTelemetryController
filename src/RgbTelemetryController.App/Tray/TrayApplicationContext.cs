@@ -1,0 +1,323 @@
+using System.Diagnostics;
+using RgbTelemetryController.App.Runtime;
+using RgbTelemetryController.Core.Lighting;
+
+namespace RgbTelemetryController.App.Tray;
+
+public interface ILogFileLauncher
+{
+    void Select(string logFilePath);
+}
+
+public sealed class ExplorerLogFileLauncher : ILogFileLauncher
+{
+    public void Select(string logFilePath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(logFilePath);
+        Process.Start(new ProcessStartInfo
+        {
+            FileName = "explorer.exe",
+            Arguments = $"/select,\"{Path.GetFullPath(logFilePath)}\"",
+            UseShellExecute = true
+        });
+    }
+}
+
+public sealed class TrayApplicationContext : ApplicationContext
+{
+    private readonly TrayCommandModel _commands;
+    private readonly ControllerLoop _controller;
+    private readonly IRuntimeNotifier _notifier;
+    private readonly ISanitizedAppLogger _logger;
+    private readonly ILogFileLauncher _logLauncher;
+    private readonly string _logFilePath;
+    private readonly IAsyncDisposable _cleanup;
+    private readonly CancellationTokenSource _lifetime = new();
+    private readonly NotifyIcon _notifyIcon;
+    private readonly ToolStripMenuItem _dynamicItem;
+    private readonly ToolStripMenuItem _interiorItem;
+    private readonly ToolStripMenuItem _allOffItem;
+    private readonly System.Windows.Forms.Timer _tooltipTimer;
+    private Task? _loopTask;
+    private bool _notifiedUnconfigured;
+    private bool _exiting;
+    private bool _traySurfaceDisposed;
+
+    public TrayApplicationContext(
+        TrayCommandModel commands,
+        ControllerLoop controller,
+        IRuntimeNotifier notifier,
+        ISanitizedAppLogger logger,
+        ILogFileLauncher logLauncher,
+        string logFilePath,
+        IAsyncDisposable cleanup)
+    {
+        _commands = commands ?? throw new ArgumentNullException(nameof(commands));
+        _controller = controller ?? throw new ArgumentNullException(nameof(controller));
+        _notifier = notifier ?? throw new ArgumentNullException(nameof(notifier));
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _logLauncher = logLauncher ?? throw new ArgumentNullException(nameof(logLauncher));
+        ArgumentException.ThrowIfNullOrWhiteSpace(logFilePath);
+        _logFilePath = logFilePath;
+        _cleanup = cleanup ?? throw new ArgumentNullException(nameof(cleanup));
+
+        var menuItems = TrayMenuDefinition.Entries.Select(CreateMenuItem).ToArray();
+        _dynamicItem = FindModeItem(menuItems, OperatingMode.Dynamic);
+        _interiorItem = FindModeItem(menuItems, OperatingMode.InteriorOnly);
+        _allOffItem = FindModeItem(menuItems, OperatingMode.AllOff);
+        var menu = new ContextMenuStrip();
+        menu.Items.AddRange(menuItems);
+
+        _notifyIcon = new NotifyIcon
+        {
+            ContextMenuStrip = menu,
+            Icon = SystemIcons.Application,
+            Text = TrayTooltip.Format(_controller.GetStateSnapshot()),
+            Visible = true
+        };
+        UpdateModeChecks();
+
+        _tooltipTimer = new System.Windows.Forms.Timer { Interval = 1000 };
+        _tooltipTimer.Tick += OnTooltipTick;
+        _tooltipTimer.Start();
+    }
+
+    public async Task StartAsync()
+    {
+        if (_commands.Config.Channels is null)
+        {
+            NotifyUnconfiguredOnce();
+            if (await _commands.IdentifyChannelsAsync(_lifetime.Token))
+            {
+                StartLoopIfConfigured();
+            }
+
+            return;
+        }
+
+        StartLoopIfConfigured();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _lifetime.Cancel();
+            DisposeTraySurface();
+            _lifetime.Dispose();
+        }
+
+        base.Dispose(disposing);
+    }
+
+    private ToolStripMenuItem CreateModeItem(string text, OperatingMode mode)
+    {
+        var item = new ToolStripMenuItem(text) { CheckOnClick = false, Tag = mode };
+        item.Click += OnModeClick;
+        return item;
+    }
+
+    private ToolStripItem CreateMenuItem(TrayMenuEntry entry)
+    {
+        if (entry.Command is null)
+        {
+            return new ToolStripSeparator();
+        }
+
+        var item = entry.Command switch
+        {
+            TrayMenuCommand.Dynamic => CreateModeItem(entry.Label!, OperatingMode.Dynamic),
+            TrayMenuCommand.InteriorOnly => CreateModeItem(entry.Label!, OperatingMode.InteriorOnly),
+            TrayMenuCommand.AllOff => CreateModeItem(entry.Label!, OperatingMode.AllOff),
+            _ => new ToolStripMenuItem(entry.Label)
+        };
+
+        switch (entry.Command)
+        {
+            case TrayMenuCommand.Identify:
+                item.Click += OnIdentifyClick;
+                break;
+            case TrayMenuCommand.OpenLog:
+                item.Click += OnOpenLogClick;
+                break;
+            case TrayMenuCommand.Exit:
+                item.Click += OnExitClick;
+                break;
+        }
+
+        return item;
+    }
+
+    private static ToolStripMenuItem FindModeItem(
+        IEnumerable<ToolStripItem> items,
+        OperatingMode mode) =>
+        items.OfType<ToolStripMenuItem>().Single(item => Equals(item.Tag, mode));
+
+    private async void OnModeClick(object? sender, EventArgs e)
+    {
+        await ExecuteUiCommandAsync(async () =>
+        {
+            var item = (ToolStripMenuItem)sender!;
+            await _commands.SelectModeAsync((OperatingMode)item.Tag!, _lifetime.Token);
+            UpdateModeChecks();
+        });
+    }
+
+    private async void OnIdentifyClick(object? sender, EventArgs e)
+    {
+        await ExecuteUiCommandAsync(async () =>
+        {
+            if (await _commands.IdentifyChannelsAsync(_lifetime.Token))
+            {
+                StartLoopIfConfigured();
+            }
+        });
+    }
+
+    private async void OnOpenLogClick(object? sender, EventArgs e)
+    {
+        await ExecuteUiCommandAsync(() =>
+        {
+            _logLauncher.Select(_logFilePath);
+            return Task.CompletedTask;
+        });
+    }
+
+    private async void OnExitClick(object? sender, EventArgs e)
+    {
+        await ExecuteUiCommandAsync(ExitAsync);
+    }
+
+    private void OnTooltipTick(object? sender, EventArgs e)
+    {
+        try
+        {
+            _notifyIcon.Text = TrayTooltip.Format(_controller.GetStateSnapshot());
+        }
+        catch (Exception exception)
+        {
+            ReportError("tray-tooltip", exception);
+        }
+    }
+
+    private async Task ExecuteUiCommandAsync(Func<Task> command)
+    {
+        try
+        {
+            await command();
+        }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
+        {
+        }
+        catch (Exception exception)
+        {
+            ReportError("tray-command", exception);
+        }
+    }
+
+    private async Task ExitAsync()
+    {
+        if (_exiting)
+        {
+            return;
+        }
+
+        _exiting = true;
+        _lifetime.Cancel();
+        try
+        {
+            try
+            {
+                if (_loopTask is not null)
+                {
+                    await _loopTask;
+                }
+            }
+            finally
+            {
+                await _controller.ShutdownAsync();
+            }
+        }
+        finally
+        {
+            try
+            {
+                await _cleanup.DisposeAsync();
+            }
+            finally
+            {
+                DisposeTraySurface();
+                ExitThread();
+            }
+        }
+    }
+
+    private void StartLoopIfConfigured()
+    {
+        if (_loopTask is null && _commands.Config.Channels is not null)
+        {
+            _loopTask = _controller.RunAsync(_lifetime.Token);
+        }
+    }
+
+    private void NotifyUnconfiguredOnce()
+    {
+        if (_notifiedUnconfigured)
+        {
+            return;
+        }
+
+        _notifiedUnconfigured = true;
+        try
+        {
+            _notifier.Notify(
+                "channels-unconfigured",
+                "Identify the ARGB channels before dynamic lighting can start.");
+        }
+        catch (Exception exception)
+        {
+            ReportError("notification", exception);
+        }
+    }
+
+    private void UpdateModeChecks()
+    {
+        _dynamicItem.Checked = _commands.IsModeChecked(OperatingMode.Dynamic);
+        _interiorItem.Checked = _commands.IsModeChecked(OperatingMode.InteriorOnly);
+        _allOffItem.Checked = _commands.IsModeChecked(OperatingMode.AllOff);
+    }
+
+    private void DisposeTraySurface()
+    {
+        if (_traySurfaceDisposed)
+        {
+            return;
+        }
+
+        _traySurfaceDisposed = true;
+        _tooltipTimer.Stop();
+        _tooltipTimer.Dispose();
+        _notifyIcon.Visible = false;
+        _notifyIcon.ContextMenuStrip?.Dispose();
+        _notifyIcon.Dispose();
+    }
+
+    private void ReportError(string eventName, Exception exception)
+    {
+        try
+        {
+            _logger.LogError(eventName, exception.GetType().Name);
+        }
+        catch
+        {
+        }
+
+        try
+        {
+            _notifier.Notify("tray-error", "A tray command failed. See the log for details.");
+        }
+        catch
+        {
+        }
+    }
+}
