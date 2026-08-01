@@ -105,6 +105,24 @@ if ($isUpdate) {
     Assert-TrustedPath -Path $installDir -TrustedRoot $localAppDataPath
 }
 
+# An update renames the install directory, which Windows refuses while the
+# tray app still holds its files, so stop the running instance first.
+if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
+    Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+}
+
+Get-Process -Name 'RgbTelemetryController.App' -ErrorAction SilentlyContinue |
+    Stop-Process -ErrorAction Stop
+
+$exitDeadline = (Get-Date).AddSeconds(15)
+while ((Get-Process -Name 'RgbTelemetryController.App' -ErrorAction SilentlyContinue) -and (Get-Date) -lt $exitDeadline) {
+    Start-Sleep -Milliseconds 250
+}
+
+if (Get-Process -Name 'RgbTelemetryController.App' -ErrorAction SilentlyContinue) {
+    throw 'A running RgbTelemetryController instance could not be stopped; close it and retry.'
+}
+
 $stagingDir = [IO.Path]::GetFullPath((Join-Path -Path $programsDirectory -ChildPath "$taskName.staging.$([Guid]::NewGuid().ToString('N'))"))
 $backupDir = [IO.Path]::GetFullPath((Join-Path -Path $programsDirectory -ChildPath "$taskName.backup.$([Guid]::NewGuid().ToString('N'))"))
 $stagingMarker = Join-Path -Path $stagingDir -ChildPath $InstallMarkerFileName
