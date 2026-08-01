@@ -1,0 +1,497 @@
+# Aura USB Lighting Backend Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Supersedes:** `2026-08-02-direct-hardware-lighting-backend.md`. Tasks 1-8 of that plan built an SMBus path that measurement disproved: the board's lighting controller is a USB device, not an SMBus slave. Its commits stay in the branch history; Task 3 of this plan deletes the code.
+
+**Goal:** Drive the mainboard zone, the three addressable headers and the GPU zone directly, with no ASUS software, no kernel driver for lighting, and no elevation for the board path.
+
+**Architecture:** `ILightingBackend` stays the seam. `DirectLightingBackend` talks to the `AURA LED Controller` (`USB\VID_0B05&PID_19AF`) through a Windows HID transport using 65-byte reports, and to the GPU through NVAPI I2C. Protocol encoding is separate from transport, so every packet is testable without hardware.
+
+**Tech Stack:** .NET 10 (`net10.0-windows`), C#, WinForms tray host, xUnit, Windows HID (`hid.dll`, `setupapi.dll`), NVAPI.
+
+## Global Constraints
+
+- Target framework `net10.0-windows`, `PlatformTarget` x64, nullable enabled, `TreatWarningsAsErrors` — a warning fails the build.
+- No new package references. HID and NVAPI are reached by P/Invoke.
+- The board path must work without administrator rights. Nothing in it may require elevation.
+- Reports are 65 bytes: byte 0 is the report id `0xEC`, bytes 1-64 are payload.
+- Known protocol constants, verified from the OpenRGB project's documentation: `0xEC 0x82` requests the firmware version and is answered by `0xEC 0x02`; `0xEC 0xB0` requests the configuration table and is answered by `0xEC 0x30`; `0xEC 0x52 0x53 0x00 0x01` switches the controller to direct mode.
+- Frame cadence stays 1 Hz.
+- Tests are xUnit; every task ends green with `dotnet test RgbTelemetryController.sln`.
+- Style: file-scoped namespaces, `sealed` types, `ArgumentNullException.ThrowIfNull`, records for value shapes.
+
+---
+
+## File Structure
+
+**Created:**
+
+| File | Responsibility |
+| --- | --- |
+| `src/RgbTelemetryController.App/Lighting/Usb/IAuraUsbTransport.cs` | Report-level device access: write a report, read a report |
+| `src/RgbTelemetryController.App/Lighting/Usb/HidAuraUsbTransport.cs` | `IAuraUsbTransport` over Windows HID |
+| `src/RgbTelemetryController.App/Lighting/Usb/HidDeviceEnumerator.cs` | Finds the Aura interface path by vendor and product id |
+| `src/RgbTelemetryController.App/Lighting/Aura/AuraReports.cs` | Report constants and encoders |
+| `src/RgbTelemetryController.App/Lighting/Aura/AuraController.cs` | Firmware query, config table, direct mode, zone writes, commit |
+| `tests/RgbTelemetryController.App.Tests/Lighting/FakeAuraUsbTransport.cs` | Recording fake |
+| `tests/RgbTelemetryController.App.Tests/Lighting/AuraReportsTests.cs` | Encoding |
+| `tests/RgbTelemetryController.App.Tests/Lighting/AuraControllerTests.cs` | Sequences |
+
+**Modified:** `DirectLightingBackend.cs` and its tests (Task 3), `AppHost.cs` (Task 4).
+
+**Deleted in Task 3:** `Lighting/Smbus/` (three files), `Lighting/Ene/` (three files), and the tests `SmbusAddressGuardTests.cs`, `FakeSmbusTransport.cs`, `EneControllerTests.cs`, `EneDiscoveryTests.cs`.
+
+---
+
+## Task 1: HID transport
+
+**Files:**
+- Create: `src/RgbTelemetryController.App/Lighting/Usb/IAuraUsbTransport.cs`
+- Create: `src/RgbTelemetryController.App/Lighting/Usb/HidDeviceEnumerator.cs`
+- Create: `src/RgbTelemetryController.App/Lighting/Usb/HidAuraUsbTransport.cs`
+- Create: `tests/RgbTelemetryController.App.Tests/Lighting/FakeAuraUsbTransport.cs`
+
+**Interfaces:**
+- Consumes: nothing.
+- Produces:
+  - `interface IAuraUsbTransport : IDisposable` with `void WriteReport(ReadOnlySpan<byte> report)` and `int ReadReport(Span<byte> report)`.
+  - `static class HidDeviceEnumerator` with `static IReadOnlyList<string> FindDevicePaths(ushort vendorId, ushort productId)`.
+  - `sealed class HidAuraUsbTransport : IAuraUsbTransport` with `static HidAuraUsbTransport Open()` and `const ushort VendorId = 0x0B05`, `const ushort ProductId = 0x19AF`, `const int ReportLength = 65`.
+  - `internal sealed class FakeAuraUsbTransport : IAuraUsbTransport` with `List<byte[]> Written`, `Queue<byte[]> Responses`, `bool Disposed`.
+
+The enumerator uses `SetupDiGetClassDevs` with the HID class GUID `{4D1E55B2-F16F-11CF-88CB-001111000030}`, walks the interfaces, opens each with `CreateFile`, and keeps those whose `HidD_GetAttributes` match. The transport opens the first match with read and write access, `FILE_SHARE_READ | FILE_SHARE_WRITE`, and writes with `HidD_SetOutputReport` so the call does not block when the device has no interrupt out endpoint.
+
+- [ ] **Step 1: Write the interface and the fake**
+
+```csharp
+namespace RgbTelemetryController.App.Lighting.Usb;
+
+public interface IAuraUsbTransport : IDisposable
+{
+    void WriteReport(ReadOnlySpan<byte> report);
+
+    int ReadReport(Span<byte> report);
+}
+```
+
+```csharp
+using RgbTelemetryController.App.Lighting.Usb;
+
+namespace RgbTelemetryController.App.Tests.Lighting;
+
+internal sealed class FakeAuraUsbTransport : IAuraUsbTransport
+{
+    public List<byte[]> Written { get; } = [];
+
+    public Queue<byte[]> Responses { get; } = [];
+
+    public bool Disposed { get; private set; }
+
+    public void WriteReport(ReadOnlySpan<byte> report) => Written.Add(report.ToArray());
+
+    public int ReadReport(Span<byte> report)
+    {
+        if (Responses.Count == 0)
+        {
+            return 0;
+        }
+
+        var response = Responses.Dequeue();
+        response.CopyTo(report);
+        return response.Length;
+    }
+
+    public void Dispose() => Disposed = true;
+}
+```
+
+- [ ] **Step 2: Write the enumerator and the transport**
+
+Both are P/Invoke edges with no unit tests, exactly like the transport they replace. Required imports: `SetupDiGetClassDevs`, `SetupDiEnumDeviceInterfaces`, `SetupDiGetDeviceInterfaceDetail`, `SetupDiDestroyDeviceInfoList` from `setupapi.dll`; `HidD_GetAttributes`, `HidD_SetOutputReport`, `HidD_GetInputReport` from `hid.dll`; `CreateFileW` and `CloseHandle` from `kernel32.dll`.
+
+`Open()` throws `InvalidOperationException` when no matching device is present, with a message naming the `AURA LED Controller` and the vendor and product ids, so the log entry is diagnosable.
+
+Every handle opened during enumeration must be closed before returning; the only handle that survives is the one the transport keeps.
+
+- [ ] **Step 3: Verify the device is reachable before going further**
+
+Run this against the real machine, without elevation:
+
+```bash
+pwsh -NoProfile -Command "Get-PnpDevice -PresentOnly | Where-Object InstanceId -match 'VID_0B05&PID_19AF' | Format-Table -AutoSize Status,Class,FriendlyName"
+```
+
+Expected: an `AURA LED Controller` and a HID-compliant vendor-defined device, both `OK`. If they are absent, stop and report — the rest of the plan cannot work.
+
+- [ ] **Step 4: Build**
+
+Run: `dotnet build RgbTelemetryController.sln -c Debug`
+Expected: `0 Error(s)`.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/RgbTelemetryController.App/Lighting/Usb tests/RgbTelemetryController.App.Tests/Lighting/FakeAuraUsbTransport.cs
+git commit -m "feat: reach the Aura USB controller over HID"
+```
+
+---
+
+## Task 2: Aura report protocol
+
+**Files:**
+- Create: `src/RgbTelemetryController.App/Lighting/Aura/AuraReports.cs`
+- Create: `src/RgbTelemetryController.App/Lighting/Aura/AuraController.cs`
+- Test: `tests/RgbTelemetryController.App.Tests/Lighting/AuraReportsTests.cs`
+- Test: `tests/RgbTelemetryController.App.Tests/Lighting/AuraControllerTests.cs`
+
+**Interfaces:**
+- Consumes: `IAuraUsbTransport`, `FakeAuraUsbTransport`, `RgbColor`.
+- Produces:
+  - `static class AuraReports` with `const byte ReportId = 0xEC`, `const int Length = 65`, and `static byte[] FirmwareRequest()`, `static byte[] ConfigTableRequest()`, `static byte[] DirectModeRequest()`, `static byte[] DirectWrite(byte channel, byte start, IReadOnlyList<RgbColor> colors)`, `static byte[] Commit(byte channel)`.
+  - `sealed class AuraController(IAuraUsbTransport transport)` with `string ReadFirmware()`, `byte[] ReadConfigTable()`, `void EnableDirectMode()`, `void WriteChannel(byte channel, IReadOnlyList<RgbColor> colors)`.
+
+`DirectWrite` lays out `0xEC 0x40 channel start count` followed by red, green, blue per LED. `Commit` lays out `0xEC 0x3F channel 0xFF`. Both are the layouts OpenRGB uses for this controller family; Step 4 verifies them against the device before Task 3 depends on them.
+
+- [ ] **Step 1: Write the failing tests**
+
+```csharp
+using RgbTelemetryController.App.Lighting.Aura;
+using RgbTelemetryController.Core.Color;
+
+namespace RgbTelemetryController.App.Tests.Lighting;
+
+public sealed class AuraReportsTests
+{
+    [Fact]
+    public void Every_report_is_65_bytes_and_starts_with_the_report_id()
+    {
+        foreach (var report in new[]
+                 {
+                     AuraReports.FirmwareRequest(),
+                     AuraReports.ConfigTableRequest(),
+                     AuraReports.DirectModeRequest(),
+                     AuraReports.DirectWrite(0, 0, [RgbColor.Red]),
+                     AuraReports.Commit(0)
+                 })
+        {
+            Assert.Equal(65, report.Length);
+            Assert.Equal(0xEC, report[0]);
+        }
+    }
+
+    [Fact]
+    public void Firmware_and_config_requests_use_their_documented_commands()
+    {
+        Assert.Equal(0x82, AuraReports.FirmwareRequest()[1]);
+        Assert.Equal(0xB0, AuraReports.ConfigTableRequest()[1]);
+    }
+
+    [Fact]
+    public void Direct_mode_request_carries_its_documented_payload()
+    {
+        Assert.Equal<byte[]>([0xEC, 0x52, 0x53, 0x00, 0x01], AuraReports.DirectModeRequest()[..5]);
+    }
+
+    [Fact]
+    public void Direct_write_carries_channel_start_count_then_rgb_triples()
+    {
+        var report = AuraReports.DirectWrite(2, 0, [new RgbColor(1, 2, 3), new RgbColor(4, 5, 6)]);
+
+        Assert.Equal<byte[]>([0xEC, 0x40, 2, 0, 2, 1, 2, 3, 4, 5, 6], report[..11]);
+        Assert.All(report[11..], value => Assert.Equal(0, value));
+    }
+
+    [Fact]
+    public void Commit_names_its_channel()
+    {
+        Assert.Equal<byte[]>([0xEC, 0x3F, 3, 0xFF], AuraReports.Commit(3)[..4]);
+    }
+}
+```
+
+```csharp
+using RgbTelemetryController.App.Lighting.Aura;
+using RgbTelemetryController.Core.Color;
+
+namespace RgbTelemetryController.App.Tests.Lighting;
+
+public sealed class AuraControllerTests
+{
+    [Fact]
+    public void Firmware_read_sends_the_request_and_decodes_the_answer()
+    {
+        var transport = new FakeAuraUsbTransport();
+        var response = new byte[65];
+        response[0] = 0xEC;
+        response[1] = 0x02;
+        "AUMA0-E6K5"u8.CopyTo(response.AsSpan(2));
+        transport.Responses.Enqueue(response);
+
+        var firmware = new AuraController(transport).ReadFirmware();
+
+        Assert.Equal(0x82, Assert.Single(transport.Written)[1]);
+        Assert.StartsWith("AUMA0", firmware, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Channel_write_sends_the_data_then_the_commit_for_that_channel()
+    {
+        var transport = new FakeAuraUsbTransport();
+
+        new AuraController(transport).WriteChannel(1, [RgbColor.Green]);
+
+        Assert.Equal(2, transport.Written.Count);
+        Assert.Equal(0x40, transport.Written[0][1]);
+        Assert.Equal(1, transport.Written[0][2]);
+        Assert.Equal(0x3F, transport.Written[1][1]);
+        Assert.Equal(1, transport.Written[1][2]);
+    }
+
+    [Fact]
+    public void Direct_mode_is_requested_once_per_call()
+    {
+        var transport = new FakeAuraUsbTransport();
+
+        new AuraController(transport).EnableDirectMode();
+
+        Assert.Equal<byte[]>([0xEC, 0x52, 0x53, 0x00, 0x01], Assert.Single(transport.Written)[..5]);
+    }
+}
+```
+
+- [ ] **Step 2: Run the tests to verify they fail**
+
+Run: `dotnet test tests\RgbTelemetryController.App.Tests\RgbTelemetryController.App.Tests.csproj --filter FullyQualifiedName~Aura`
+Expected: build error, `AuraReports` does not exist.
+
+- [ ] **Step 3: Implement both types**
+
+```csharp
+using RgbTelemetryController.Core.Color;
+
+namespace RgbTelemetryController.App.Lighting.Aura;
+
+public static class AuraReports
+{
+    public const byte ReportId = 0xEC;
+    public const int Length = 65;
+
+    private const byte FirmwareCommand = 0x82;
+    private const byte ConfigTableCommand = 0xB0;
+    private const byte DirectWriteCommand = 0x40;
+    private const byte CommitCommand = 0x3F;
+
+    public static byte[] FirmwareRequest() => Create(FirmwareCommand);
+
+    public static byte[] ConfigTableRequest() => Create(ConfigTableCommand);
+
+    public static byte[] DirectModeRequest()
+    {
+        var report = Create(0x52);
+        report[2] = 0x53;
+        report[3] = 0x00;
+        report[4] = 0x01;
+        return report;
+    }
+
+    public static byte[] DirectWrite(byte channel, byte start, IReadOnlyList<RgbColor> colors)
+    {
+        ArgumentNullException.ThrowIfNull(colors);
+        var report = Create(DirectWriteCommand);
+        report[2] = channel;
+        report[3] = start;
+        report[4] = (byte)colors.Count;
+        for (var index = 0; index < colors.Count; index++)
+        {
+            var offset = 5 + (index * 3);
+            report[offset] = colors[index].R;
+            report[offset + 1] = colors[index].G;
+            report[offset + 2] = colors[index].B;
+        }
+
+        return report;
+    }
+
+    public static byte[] Commit(byte channel)
+    {
+        var report = Create(CommitCommand);
+        report[2] = channel;
+        report[3] = 0xFF;
+        return report;
+    }
+
+    private static byte[] Create(byte command)
+    {
+        var report = new byte[Length];
+        report[0] = ReportId;
+        report[1] = command;
+        return report;
+    }
+}
+```
+
+```csharp
+using System.Text;
+using RgbTelemetryController.App.Lighting.Usb;
+using RgbTelemetryController.Core.Color;
+
+namespace RgbTelemetryController.App.Lighting.Aura;
+
+public sealed class AuraController
+{
+    private readonly IAuraUsbTransport _transport;
+
+    public AuraController(IAuraUsbTransport transport)
+    {
+        ArgumentNullException.ThrowIfNull(transport);
+        _transport = transport;
+    }
+
+    public string ReadFirmware() => Encoding.ASCII
+        .GetString(Request(AuraReports.FirmwareRequest()).AsSpan(2, 16))
+        .TrimEnd('\0');
+
+    public byte[] ReadConfigTable() => Request(AuraReports.ConfigTableRequest());
+
+    public void EnableDirectMode() => _transport.WriteReport(AuraReports.DirectModeRequest());
+
+    public void WriteChannel(byte channel, IReadOnlyList<RgbColor> colors)
+    {
+        ArgumentNullException.ThrowIfNull(colors);
+        _transport.WriteReport(AuraReports.DirectWrite(channel, 0, colors));
+        _transport.WriteReport(AuraReports.Commit(channel));
+    }
+
+    private byte[] Request(byte[] report)
+    {
+        _transport.WriteReport(report);
+        var response = new byte[AuraReports.Length];
+        _ = _transport.ReadReport(response);
+        return response;
+    }
+}
+```
+
+- [ ] **Step 4: Run the tests, then confirm the protocol against the real device**
+
+Run: `dotnet test RgbTelemetryController.sln`
+Expected: PASS.
+
+Then, on the machine and without elevation, open the transport, call `ReadFirmware` and `ReadConfigTable`, and print both. Expected: a printable firmware string and a non-zero configuration table. Record the table bytes in the task report — Task 3 reads the header count and LED capacity from it. If the device answers only zeros, stop and report: the request layout is wrong and guessing further wastes time.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/RgbTelemetryController.App/Lighting/Aura tests/RgbTelemetryController.App.Tests/Lighting/AuraReportsTests.cs tests/RgbTelemetryController.App.Tests/Lighting/AuraControllerTests.cs
+git commit -m "feat: encode the Aura USB report protocol"
+```
+
+---
+
+## Task 3: Move the backend onto the Aura controller and delete the SMBus stack
+
+**Files:**
+- Modify: `src/RgbTelemetryController.App/Lighting/DirectLightingBackend.cs`
+- Modify: `tests/RgbTelemetryController.App.Tests/Lighting/DirectLightingBackendTests.cs`
+- Delete: `src/RgbTelemetryController.App/Lighting/Smbus/` and `src/RgbTelemetryController.App/Lighting/Ene/`
+- Delete: `tests/RgbTelemetryController.App.Tests/Lighting/SmbusAddressGuardTests.cs`, `FakeSmbusTransport.cs`, `EneControllerTests.cs`, `EneDiscoveryTests.cs`
+
+**Interfaces:**
+- Consumes: `AuraController`, `IAuraUsbTransport`, `FakeAuraUsbTransport`.
+- Produces: `DirectLightingBackend(Func<IAuraUsbTransport> transportFactory)`. `EnumerateAsync` reports `Mainboard`, `Header 1`, `Header 2`, `Header 3`. `ApplyAsync` writes the mainboard zone and the three mapped headers. `IdentifyAsync` writes red, green, blue to headers 1, 2, 3. Channel numbering: the mainboard is channel 0 and `ArgbChannel.StripN` is channel N, unless the configuration table recorded in Task 2 says otherwise, in which case follow the table and say so in the report.
+
+The two files deleted from `Lighting/` have no remaining consumers once this task compiles; that is the check that the deletion is complete.
+
+- [ ] **Step 1: Rewrite the backend tests against the USB fake**
+
+Keep the existing test names. Replace the bus-level assertions with report-level ones: a zone's colour must appear in a `0x40` report whose channel byte is the mapped channel, and each written channel must be followed by its `0x3F` commit. Assert that identification writes red to channel 1, green to 2 and blue to 3, by channel byte rather than by call order. Assert that a released backend disposes the transport exactly once.
+
+- [ ] **Step 2: Run them to verify they fail**
+
+Run: `dotnet test tests\RgbTelemetryController.App.Tests\RgbTelemetryController.App.Tests.csproj --filter FullyQualifiedName~DirectLightingBackendTests`
+Expected: build error, the constructor takes the old transport type.
+
+- [ ] **Step 3: Rewrite the backend and delete the dead stack**
+
+Swap the field and constructor to `Func<IAuraUsbTransport>`, replace discovery with `AuraController` construction plus `EnableDirectMode`, and map zones to channels. Then:
+
+```bash
+git rm -r src/RgbTelemetryController.App/Lighting/Smbus src/RgbTelemetryController.App/Lighting/Ene
+git rm tests/RgbTelemetryController.App.Tests/Lighting/SmbusAddressGuardTests.cs tests/RgbTelemetryController.App.Tests/Lighting/FakeSmbusTransport.cs tests/RgbTelemetryController.App.Tests/Lighting/EneControllerTests.cs tests/RgbTelemetryController.App.Tests/Lighting/EneDiscoveryTests.cs
+```
+
+- [ ] **Step 4: Run the whole suite**
+
+Run: `dotnet test RgbTelemetryController.sln`
+Expected: PASS, with no reference to the deleted namespaces anywhere.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add -A
+git commit -m "feat: drive the board zones over Aura USB and drop the SMBus path"
+```
+
+---
+
+## Task 4: Wire it into the application and bring it up on hardware
+
+**Files:**
+- Modify: `src/RgbTelemetryController.App/AppHost.cs`
+
+**Interfaces:**
+- Consumes: `DirectLightingBackend`, `HidAuraUsbTransport.Open`.
+- Produces: the running application drives lighting over USB.
+
+- [ ] **Step 1: Replace the factory**
+
+```csharp
+            lightingBackend = new DirectLightingBackend(HidAuraUsbTransport.Open);
+```
+
+- [ ] **Step 2: Run the whole suite**
+
+Run: `dotnet test RgbTelemetryController.sln`
+Expected: PASS.
+
+- [ ] **Step 3: Commit**
+
+```bash
+git add src/RgbTelemetryController.App/AppHost.cs
+git commit -m "feat: run the tray application on the Aura USB backend"
+```
+
+- [ ] **Step 4: Publish, install and verify on hardware — controller-held**
+
+```bash
+dotnet publish src\RgbTelemetryController.App\RgbTelemetryController.App.csproj -c Release -r win-x64 --self-contained true -o artifacts\publish
+```
+
+Install with `scripts\install.ps1 -PublishDirectory .\artifacts\publish` from an elevated PowerShell, then run `Identify ARGB channels` from the tray. Expected: header 1 red, header 2 green, header 3 blue, with no ASUS service running. Assign the mapping the user reports, then check `Dynamic` and `Interior only`.
+
+If nothing lights, the configuration table recorded in Task 2 is the next place to look, followed by a byte-level comparison against what the vendor software sends. Change one variable per cycle.
+
+---
+
+## Task 5: NVAPI I2C transport
+
+Unchanged from the superseded plan's Task 9. Create `src/RgbTelemetryController.App/Lighting/Gpu/IGpuI2cTransport.cs` and `NvapiI2cTransport.cs`, resolve every NVAPI function through the single `nvapi_QueryInterface` export, and verify against the card by reading a signature from candidate addresses `0x29`, `0x2A`, `0x66`, `0x67` with a temporary harness that is deleted afterwards.
+
+## Task 6: GPU zone in the backend
+
+Unchanged from the superseded plan's Task 10. `DirectLightingBackend` gains an optional GPU transport factory; a missing or failing GPU bus reports no GPU device and skips `frame.Gpu` rather than failing the frame.
+
+## Task 7: Remove the Aura SDK backend
+
+Unchanged from the superseded plan's Task 11. Delete `AuraLightingBackend.cs`, `AuraSdkFacade.cs`, `AuraStaWorker.cs` and their tests, remove `AuraDeviceMismatchException` handling from `ControllerLoop`, reduce the conflict list to competing user applications, and update the README prerequisites: PawnIO for CPU temperatures only, NVIDIA driver for the GPU zone, no ASUS software.
+
+---
+
+## Self-Review Notes
+
+- Spec coverage: HID transport and discovery (Task 1), report protocol and its device verification (Task 2), board zones plus removal of the disproved path (Task 3), application wiring and hardware bring-up (Task 4), GPU (Tasks 5-6), Aura SDK removal and documentation (Task 7).
+- Names used consistently: `IAuraUsbTransport`, `HidAuraUsbTransport`, `HidDeviceEnumerator`, `AuraReports`, `AuraController`, `DirectLightingBackend`, `FakeAuraUsbTransport`.
+- Two steps end in observation rather than an assertion — Task 2 Step 4 and Task 4 Step 4 — and both name the expected result and the next move if it does not appear.
+- The direct-write and commit layouts in Task 2 are the least certain part of this plan. They are asserted in tests so a later correction is a one-line change with failing tests to guide it, and Task 2 Step 4 confirms them against the device before Task 3 builds on them.
