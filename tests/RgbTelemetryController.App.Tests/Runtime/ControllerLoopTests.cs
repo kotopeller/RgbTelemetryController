@@ -1,0 +1,381 @@
+using RgbTelemetryController.App.Runtime;
+using RgbTelemetryController.Core.Abstractions;
+using RgbTelemetryController.Core.Color;
+using RgbTelemetryController.Core.Configuration;
+using RgbTelemetryController.Core.Lighting;
+using RgbTelemetryController.Core.Telemetry;
+
+namespace RgbTelemetryController.App.Tests.Runtime;
+
+public sealed class ControllerLoopTests
+{
+    [Fact]
+    public async Task Conflict_releases_once_and_resumes_after_it_disappears()
+    {
+        var fixture = ControllerFixture.Create();
+        await fixture.Controller.RunIterationAsync(fixture.Now, CancellationToken.None);
+        fixture.Processes.Set("iCUE");
+        await fixture.Controller.RunIterationAsync(fixture.Now.AddSeconds(1), CancellationToken.None);
+        await fixture.Controller.RunIterationAsync(fixture.Now.AddSeconds(2), CancellationToken.None);
+        fixture.Processes.Set();
+
+        await fixture.Controller.RunIterationAsync(fixture.Now.AddSeconds(3), CancellationToken.None);
+
+        Assert.Equal(2, fixture.Lighting.AcquireCount);
+        Assert.Equal(1, fixture.Lighting.ReleaseCount);
+        Assert.Equal(2, fixture.Telemetry.ReadCount);
+        var notification = Assert.Single(fixture.Notifications.Items);
+        Assert.Equal("conflict:icue", notification.Key);
+        Assert.Contains("iCUE", notification.Message, StringComparison.Ordinal);
+        Assert.False(fixture.Controller.GetStateSnapshot().IsSuspended);
+    }
+
+    [Fact]
+    public async Task Normal_iteration_applies_dynamic_frame_after_acquisition()
+    {
+        var fixture = ControllerFixture.Create(new RawTelemetry(70, 60, 10, 90));
+
+        await fixture.Controller.RunIterationAsync(fixture.Now, CancellationToken.None);
+
+        Assert.Equal(1, fixture.Lighting.AcquireCount);
+        var applied = Assert.Single(fixture.Lighting.Applied);
+        Assert.Equal(fixture.Config.Channels, applied.Mapping);
+        Assert.Equal(
+            new LightingFrame(RgbColor.Yellow, RgbColor.Green, RgbColor.Yellow, RgbColor.Red, RgbColor.Yellow),
+            applied.Frame);
+    }
+
+    [Fact]
+    public async Task Telemetry_exception_is_logged_as_missing_and_a_future_iteration_continues()
+    {
+        var fixture = ControllerFixture.Create(new RawTelemetry(70, 60, 10, 90));
+        await fixture.Controller.RunIterationAsync(fixture.Now, CancellationToken.None);
+        fixture.Telemetry.NextError = new InvalidOperationException("sensitive sensor detail");
+
+        await fixture.Controller.RunIterationAsync(fixture.Now.AddSeconds(1), CancellationToken.None);
+        fixture.Telemetry.Current = new RawTelemetry(85, 85, 90, 90);
+        await fixture.Controller.RunIterationAsync(fixture.Now.AddSeconds(2), CancellationToken.None);
+
+        Assert.Equal(3, fixture.Lighting.Applied.Count);
+        Assert.Equal(
+            new LightingFrame(RgbColor.Red, RgbColor.Red, RgbColor.Red, RgbColor.Red, RgbColor.Red),
+            fixture.Lighting.Applied[^1].Frame);
+        var entry = Assert.Single(fixture.Logger.Entries);
+        Assert.Equal("telemetry-read", entry.EventName);
+        Assert.Equal(nameof(InvalidOperationException), entry.ErrorType);
+        Assert.DoesNotContain("sensitive sensor detail", entry.EventName, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Missing_for_eleven_seconds_applies_purple_and_notifies_each_metric_once()
+    {
+        var fixture = ControllerFixture.Create(new RawTelemetry(70, 60, 10, 90));
+        await fixture.Controller.RunIterationAsync(fixture.Now, CancellationToken.None);
+        fixture.Telemetry.Current = new RawTelemetry(null, null, null, null);
+
+        await fixture.Controller.RunIterationAsync(fixture.Now.AddSeconds(11), CancellationToken.None);
+        await fixture.Controller.RunIterationAsync(fixture.Now.AddSeconds(12), CancellationToken.None);
+
+        var purple = new LightingFrame(
+            RgbColor.DimPurple,
+            RgbColor.DimPurple,
+            RgbColor.DimPurple,
+            RgbColor.DimPurple,
+            RgbColor.DimPurple);
+        Assert.Equal(purple, fixture.Lighting.Applied[^1].Frame);
+        Assert.Equal(4, fixture.Notifications.Items.Count);
+        Assert.Contains(fixture.Notifications.Items, item => item.Message.Contains("CPU package temperature", StringComparison.Ordinal));
+        Assert.Contains(fixture.Notifications.Items, item => item.Message.Contains("GPU core temperature", StringComparison.Ordinal));
+        Assert.Contains(fixture.Notifications.Items, item => item.Message.Contains("CPU load", StringComparison.Ordinal));
+        Assert.Contains(fixture.Notifications.Items, item => item.Message.Contains("GPU load", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Two_consecutive_valid_samples_recover_missing_metrics()
+    {
+        var fixture = ControllerFixture.Create(new RawTelemetry(70, 60, 10, 90));
+        await fixture.Controller.RunIterationAsync(fixture.Now, CancellationToken.None);
+        fixture.Telemetry.Current = new RawTelemetry(null, null, null, null);
+        await fixture.Controller.RunIterationAsync(fixture.Now.AddSeconds(11), CancellationToken.None);
+        fixture.Telemetry.Current = new RawTelemetry(50, 50, 50, 50);
+
+        await fixture.Controller.RunIterationAsync(fixture.Now.AddSeconds(12), CancellationToken.None);
+        var firstRecoveryFrame = fixture.Lighting.Applied[^1].Frame;
+        await fixture.Controller.RunIterationAsync(fixture.Now.AddSeconds(13), CancellationToken.None);
+
+        Assert.All(firstRecoveryFrame.AllColors, color => Assert.Equal(RgbColor.DimPurple, color));
+        Assert.Equal(
+            new LightingFrame(RgbColor.Green, RgbColor.Yellow, RgbColor.Green, RgbColor.Yellow, RgbColor.Green),
+            fixture.Lighting.Applied[^1].Frame);
+        var state = fixture.Controller.GetStateSnapshot();
+        Assert.Equal(50, state.CpuPackageC);
+        Assert.Equal(50, state.GpuCoreC);
+        Assert.Equal(50, state.CpuLoadPercent);
+        Assert.Equal(50, state.GpuLoadPercent);
+    }
+
+    [Fact]
+    public async Task Missing_channels_skip_acquisition_and_output_without_guessing_a_mapping()
+    {
+        var fixture = ControllerFixture.Create(
+            config: ControllerFixture.DefaultConfig with { Channels = null });
+
+        await fixture.Controller.RunIterationAsync(fixture.Now, CancellationToken.None);
+
+        Assert.Equal(1, fixture.Telemetry.ReadCount);
+        Assert.Equal(0, fixture.Lighting.AcquireCount);
+        Assert.Empty(fixture.Lighting.Applied);
+    }
+
+    [Fact]
+    public async Task Updated_mode_is_used_by_output_and_state_snapshot()
+    {
+        var fixture = ControllerFixture.Create(new RawTelemetry(70, 60, 10, 90));
+
+        fixture.Controller.SetMode(OperatingMode.InteriorOnly);
+        await fixture.Controller.RunIterationAsync(fixture.Now, CancellationToken.None);
+
+        Assert.Equal(OperatingMode.InteriorOnly, fixture.Controller.GetStateSnapshot().Mode);
+        Assert.Equal(
+            new LightingFrame(RgbColor.Black, RgbColor.Green, RgbColor.Yellow, RgbColor.Red, RgbColor.Yellow),
+            fixture.Lighting.Applied[^1].Frame);
+        Assert.Throws<ArgumentOutOfRangeException>(() => fixture.Controller.SetMode((OperatingMode)99));
+    }
+
+    [Fact]
+    public async Task Apply_occurs_only_after_a_successful_acquisition()
+    {
+        var fixture = ControllerFixture.Create();
+        fixture.Lighting.AcquireErrorsRemaining = 1;
+
+        await fixture.Controller.RunIterationAsync(fixture.Now, CancellationToken.None);
+        await fixture.Controller.RunIterationAsync(fixture.Now.AddSeconds(1), CancellationToken.None);
+
+        Assert.Equal(2, fixture.Lighting.AcquireCount);
+        Assert.Single(fixture.Lighting.Applied);
+        Assert.Contains(fixture.Logger.Entries, entry => entry.EventName == "lighting-acquire");
+    }
+
+    [Fact]
+    public async Task Concurrent_iterations_are_serialized()
+    {
+        var fixture = ControllerFixture.Create();
+        fixture.Telemetry.BlockNextRead();
+
+        var first = fixture.Controller.RunIterationAsync(fixture.Now, CancellationToken.None).AsTask();
+        await fixture.Telemetry.ReadStarted;
+        var second = fixture.Controller.RunIterationAsync(fixture.Now.AddSeconds(1), CancellationToken.None).AsTask();
+
+        Assert.Equal(1, fixture.Telemetry.ReadCount);
+        fixture.Telemetry.ReleaseRead();
+        await Task.WhenAll(first, second);
+
+        Assert.Equal(1, fixture.Telemetry.MaximumConcurrentReads);
+        Assert.Equal(1, fixture.Lighting.AcquireCount);
+        Assert.Equal(2, fixture.Lighting.Applied.Count);
+    }
+
+    [Fact]
+    public async Task Timed_loop_runs_immediately_and_cancellation_releases_without_logging_an_error()
+    {
+        var fixture = ControllerFixture.Create();
+        using var cancellation = new CancellationTokenSource();
+        fixture.Lighting.AfterApply = cancellation.Cancel;
+
+        await fixture.Controller.RunAsync(cancellation.Token);
+
+        Assert.Single(fixture.Lighting.Applied);
+        Assert.Equal(1, fixture.Lighting.ReleaseCount);
+        Assert.Empty(fixture.Logger.Entries);
+    }
+
+    private sealed class ControllerFixture
+    {
+        private static readonly DateTimeOffset FixedNow = new(2026, 8, 1, 12, 0, 0, TimeSpan.Zero);
+
+        public static ControllerConfig DefaultConfig { get; } = ControllerConfig.CreateDefault() with
+        {
+            Channels = new ChannelMapping(ArgbChannel.Strip1, ArgbChannel.Strip2, ArgbChannel.Strip3),
+            SampleIntervalSeconds = 1,
+            SmoothingTimeConstantSeconds = 1,
+            SensorHoldSeconds = 10,
+            RecoverySampleCount = 2
+        };
+
+        private ControllerFixture(
+            ControllerLoop controller,
+            FakeProcessSnapshotSource processes,
+            FakeTelemetrySource telemetry,
+            FakeLightingBackend lighting,
+            FakeRuntimeNotifier notifications,
+            FakeSanitizedAppLogger logger,
+            ControllerConfig config)
+        {
+            Controller = controller;
+            Processes = processes;
+            Telemetry = telemetry;
+            Lighting = lighting;
+            Notifications = notifications;
+            Logger = logger;
+            Config = config;
+        }
+
+        public ControllerLoop Controller { get; }
+        public FakeProcessSnapshotSource Processes { get; }
+        public FakeTelemetrySource Telemetry { get; }
+        public FakeLightingBackend Lighting { get; }
+        public FakeRuntimeNotifier Notifications { get; }
+        public FakeSanitizedAppLogger Logger { get; }
+        public ControllerConfig Config { get; }
+        public DateTimeOffset Now => FixedNow;
+
+        public static ControllerFixture Create(
+            RawTelemetry? telemetry = null,
+            ControllerConfig? config = null)
+        {
+            config ??= DefaultConfig;
+            var processes = new FakeProcessSnapshotSource();
+            var telemetrySource = new FakeTelemetrySource(telemetry ?? new RawTelemetry(70, 60, 10, 90));
+            var lighting = new FakeLightingBackend();
+            var notifications = new FakeRuntimeNotifier();
+            var logger = new FakeSanitizedAppLogger();
+            var controller = new ControllerLoop(
+                new ConflictDetector(processes),
+                telemetrySource,
+                lighting,
+                config,
+                TelemetryColorPolicy.CreateDefault(),
+                notifications,
+                logger,
+                new FixedTimeProvider(FixedNow));
+            return new ControllerFixture(controller, processes, telemetrySource, lighting, notifications, logger, config);
+        }
+    }
+
+    private sealed class FixedTimeProvider(DateTimeOffset now) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => now;
+    }
+
+    private sealed class FakeProcessSnapshotSource : IProcessSnapshotSource
+    {
+        private string[] _names = [];
+
+        public IReadOnlyList<string> GetProcessNames() => _names;
+
+        public void Set(params string[] names) => _names = names;
+    }
+
+    private sealed class FakeTelemetrySource(RawTelemetry telemetry) : IHardwareTelemetrySource
+    {
+        private TaskCompletionSource? _readStarted;
+        private TaskCompletionSource? _releaseRead;
+        private int _concurrentReads;
+
+        public RawTelemetry Current { get; set; } = telemetry;
+        public Exception? NextError { get; set; }
+        public int ReadCount { get; private set; }
+        public int MaximumConcurrentReads { get; private set; }
+        public Task ReadStarted => _readStarted?.Task ?? Task.CompletedTask;
+
+        public async ValueTask<RawTelemetry> ReadAsync(CancellationToken cancellationToken)
+        {
+            ReadCount++;
+            var concurrentReads = Interlocked.Increment(ref _concurrentReads);
+            MaximumConcurrentReads = Math.Max(MaximumConcurrentReads, concurrentReads);
+            try
+            {
+                _readStarted?.TrySetResult();
+                if (_releaseRead is not null)
+                {
+                    await _releaseRead.Task.WaitAsync(cancellationToken);
+                    _releaseRead = null;
+                }
+
+                if (NextError is { } error)
+                {
+                    NextError = null;
+                    throw error;
+                }
+
+                return Current;
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _concurrentReads);
+            }
+        }
+
+        public void BlockNextRead()
+        {
+            _readStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            _releaseRead = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        public void ReleaseRead() => _releaseRead!.TrySetResult();
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    private sealed class FakeLightingBackend : ILightingBackend
+    {
+        public int AcquireCount { get; private set; }
+        public int ReleaseCount { get; private set; }
+        public int AcquireErrorsRemaining { get; set; }
+        public Action? AfterApply { get; set; }
+        public List<AppliedLighting> Applied { get; } = [];
+
+        public ValueTask AcquireAsync(CancellationToken cancellationToken)
+        {
+            AcquireCount++;
+            if (AcquireErrorsRemaining > 0)
+            {
+                AcquireErrorsRemaining--;
+                throw new InvalidOperationException("acquire failed");
+            }
+
+            return ValueTask.CompletedTask;
+        }
+
+        public ValueTask<IReadOnlyList<LightingDevice>> EnumerateAsync(CancellationToken cancellationToken) =>
+            ValueTask.FromResult<IReadOnlyList<LightingDevice>>([]);
+
+        public ValueTask ApplyAsync(LightingFrame frame, ChannelMapping mapping, CancellationToken cancellationToken)
+        {
+            Applied.Add(new(frame, mapping));
+            AfterApply?.Invoke();
+            return ValueTask.CompletedTask;
+        }
+
+        public ValueTask IdentifyAsync(CancellationToken cancellationToken) => ValueTask.CompletedTask;
+
+        public ValueTask ReleaseAsync(CancellationToken cancellationToken)
+        {
+            ReleaseCount++;
+            return ValueTask.CompletedTask;
+        }
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    private sealed record AppliedLighting(LightingFrame Frame, ChannelMapping Mapping);
+
+    private sealed class FakeRuntimeNotifier : IRuntimeNotifier
+    {
+        public List<Notification> Items { get; } = [];
+
+        public void Notify(string key, string message) => Items.Add(new(key, message));
+    }
+
+    private sealed record Notification(string Key, string Message);
+
+    private sealed class FakeSanitizedAppLogger : ISanitizedAppLogger
+    {
+        public List<LogEntry> Entries { get; } = [];
+
+        public void LogError(string eventName, string errorType) =>
+            Entries.Add(new(eventName, errorType));
+    }
+
+    private sealed record LogEntry(string EventName, string ErrorType);
+}

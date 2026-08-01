@@ -1,0 +1,371 @@
+using RgbTelemetryController.Core.Abstractions;
+using RgbTelemetryController.Core.Configuration;
+using RgbTelemetryController.Core.Lighting;
+using RgbTelemetryController.Core.Telemetry;
+
+namespace RgbTelemetryController.App.Runtime;
+
+public interface IRuntimeNotifier
+{
+    void Notify(string key, string message);
+}
+
+public interface ISanitizedAppLogger
+{
+    void LogError(string eventName, string errorType);
+}
+
+public sealed record ControllerRuntimeState(
+    OperatingMode Mode,
+    double? CpuPackageC,
+    double? GpuCoreC,
+    double? CpuLoadPercent,
+    double? GpuLoadPercent,
+    bool IsSuspended,
+    string? Conflict,
+    bool IsLightingAcquired);
+
+public sealed class ControllerLoop
+{
+    private const double CriticalTemperatureC = 85;
+    private const double CriticalLoadPercent = 90;
+
+    private readonly ConflictDetector _conflictDetector;
+    private readonly IHardwareTelemetrySource _telemetrySource;
+    private readonly ILightingBackend _lightingBackend;
+    private readonly ControllerConfig _config;
+    private readonly TelemetryColorPolicy _colorPolicy;
+    private readonly IRuntimeNotifier _notifier;
+    private readonly ISanitizedAppLogger _logger;
+    private readonly TimeProvider _timeProvider;
+    private readonly MetricTracker _cpuPackageTracker;
+    private readonly MetricTracker _gpuCoreTracker;
+    private readonly MetricTracker _cpuLoadTracker;
+    private readonly MetricTracker _gpuLoadTracker;
+    private readonly SemaphoreSlim _iterationGate = new(1, 1);
+    private readonly object _stateGate = new();
+    private readonly HashSet<string> _missingMetrics = new(StringComparer.Ordinal);
+    private ControllerRuntimeState _state;
+    private bool _lightingAcquired;
+    private string? _activeConflict;
+
+    public ControllerLoop(
+        ConflictDetector conflictDetector,
+        IHardwareTelemetrySource telemetrySource,
+        ILightingBackend lightingBackend,
+        ControllerConfig config,
+        TelemetryColorPolicy colorPolicy,
+        IRuntimeNotifier notifier,
+        ISanitizedAppLogger logger,
+        TimeProvider timeProvider)
+    {
+        _conflictDetector = conflictDetector ?? throw new ArgumentNullException(nameof(conflictDetector));
+        _telemetrySource = telemetrySource ?? throw new ArgumentNullException(nameof(telemetrySource));
+        _lightingBackend = lightingBackend ?? throw new ArgumentNullException(nameof(lightingBackend));
+        _config = config ?? throw new ArgumentNullException(nameof(config));
+        _colorPolicy = colorPolicy ?? throw new ArgumentNullException(nameof(colorPolicy));
+        _notifier = notifier ?? throw new ArgumentNullException(nameof(notifier));
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
+
+        _config.Validate();
+        var timeConstant = TimeSpan.FromSeconds(_config.SmoothingTimeConstantSeconds);
+        var holdDuration = TimeSpan.FromSeconds(_config.SensorHoldSeconds);
+        _cpuPackageTracker = CreateTemperatureTracker(timeConstant, holdDuration);
+        _gpuCoreTracker = CreateTemperatureTracker(timeConstant, holdDuration);
+        _cpuLoadTracker = CreateLoadTracker(timeConstant, holdDuration);
+        _gpuLoadTracker = CreateLoadTracker(timeConstant, holdDuration);
+        _state = new(_config.LastMode, null, null, null, null, false, null, false);
+    }
+
+    public ControllerRuntimeState GetStateSnapshot()
+    {
+        lock (_stateGate)
+        {
+            return _state;
+        }
+    }
+
+    public void SetMode(OperatingMode mode)
+    {
+        if (!Enum.IsDefined(mode))
+        {
+            throw new ArgumentOutOfRangeException(nameof(mode));
+        }
+
+        lock (_stateGate)
+        {
+            _state = _state with { Mode = mode };
+        }
+    }
+
+    public async ValueTask RunIterationAsync(DateTimeOffset timestamp, CancellationToken cancellationToken)
+    {
+        await _iterationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await RunIterationCoreAsync(timestamp, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            LogError("controller-iteration", exception);
+        }
+        finally
+        {
+            _iterationGate.Release();
+        }
+    }
+
+    public async Task RunAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await RunIterationAsync(_timeProvider.GetUtcNow(), cancellationToken).ConfigureAwait(false);
+            using var timer = new PeriodicTimer(
+                TimeSpan.FromSeconds(_config.SampleIntervalSeconds),
+                _timeProvider);
+            while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
+            {
+                await RunIterationAsync(_timeProvider.GetUtcNow(), cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+        finally
+        {
+            await ReleaseForShutdownAsync().ConfigureAwait(false);
+        }
+    }
+
+    private async ValueTask RunIterationCoreAsync(
+        DateTimeOffset timestamp,
+        CancellationToken cancellationToken)
+    {
+        string? conflict;
+        try
+        {
+            conflict = _conflictDetector.GetConflict();
+        }
+        catch (Exception exception)
+        {
+            LogError("conflict-scan", exception);
+            return;
+        }
+
+        if (conflict is not null)
+        {
+            await SuspendForConflictAsync(conflict, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        _activeConflict = null;
+        UpdateState(state => state with { IsSuspended = false, Conflict = null });
+
+        if (_config.Channels is not null && !await EnsureLightingAcquiredAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        RawTelemetry rawTelemetry;
+        try
+        {
+            rawTelemetry = await _telemetrySource.ReadAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            LogError("telemetry-read", exception);
+            rawTelemetry = new(null, null, null, null);
+        }
+
+        var tracked = Track(rawTelemetry, timestamp);
+        UpdateMissingNotifications(tracked);
+        UpdateTelemetryState(tracked);
+
+        if (_config.Channels is null || !_lightingAcquired)
+        {
+            return;
+        }
+
+        var colors = _colorPolicy.Map(tracked);
+        var frame = LightingPolicy.Build(GetStateSnapshot().Mode, colors, _config.MotherboardEnabled);
+        try
+        {
+            await _lightingBackend.ApplyAsync(frame, _config.Channels, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            LogError("lighting-apply", exception);
+        }
+    }
+
+    private async ValueTask SuspendForConflictAsync(string conflict, CancellationToken cancellationToken)
+    {
+        if (!string.Equals(_activeConflict, conflict, StringComparison.OrdinalIgnoreCase))
+        {
+            _activeConflict = conflict;
+            _notifier.Notify(ConflictNotificationKey(conflict), $"RGB output paused while {conflict} is running.");
+        }
+
+        UpdateState(state => state with { IsSuspended = true, Conflict = conflict });
+        if (!_lightingAcquired)
+        {
+            return;
+        }
+
+        try
+        {
+            await _lightingBackend.ReleaseAsync(cancellationToken).ConfigureAwait(false);
+            SetLightingAcquired(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            LogError("lighting-release", exception);
+        }
+    }
+
+    private async ValueTask<bool> EnsureLightingAcquiredAsync(CancellationToken cancellationToken)
+    {
+        if (_lightingAcquired)
+        {
+            return true;
+        }
+
+        try
+        {
+            await _lightingBackend.AcquireAsync(cancellationToken).ConfigureAwait(false);
+            SetLightingAcquired(true);
+            return true;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            LogError("lighting-acquire", exception);
+            return false;
+        }
+    }
+
+    private TrackedTelemetry Track(RawTelemetry raw, DateTimeOffset timestamp) => new(
+        _cpuPackageTracker.Update(raw.CpuPackageC, timestamp, IsCritical(raw.CpuPackageC, CriticalTemperatureC)),
+        _gpuCoreTracker.Update(raw.GpuCoreC, timestamp, IsCritical(raw.GpuCoreC, CriticalTemperatureC)),
+        _cpuLoadTracker.Update(raw.CpuLoadPercent, timestamp, IsCritical(raw.CpuLoadPercent, CriticalLoadPercent)),
+        _gpuLoadTracker.Update(raw.GpuLoadPercent, timestamp, IsCritical(raw.GpuLoadPercent, CriticalLoadPercent)));
+
+    private void UpdateMissingNotifications(TrackedTelemetry tracked)
+    {
+        UpdateMissingNotification("cpu-package", "CPU package temperature", tracked.CpuPackage);
+        UpdateMissingNotification("gpu-core", "GPU core temperature", tracked.GpuCore);
+        UpdateMissingNotification("cpu-load", "CPU load", tracked.CpuLoad);
+        UpdateMissingNotification("gpu-load", "GPU load", tracked.GpuLoad);
+    }
+
+    private void UpdateMissingNotification(string key, string displayName, TrackedMetric metric)
+    {
+        if (metric.Status == MetricStatus.Missing)
+        {
+            if (_missingMetrics.Add(key))
+            {
+                _notifier.Notify($"sensor-missing:{key}", $"{displayName} sensor is missing.");
+            }
+
+            return;
+        }
+
+        _missingMetrics.Remove(key);
+    }
+
+    private void UpdateTelemetryState(TrackedTelemetry tracked)
+    {
+        UpdateState(state => state with
+        {
+            CpuPackageC = LatestValid(state.CpuPackageC, tracked.CpuPackage),
+            GpuCoreC = LatestValid(state.GpuCoreC, tracked.GpuCore),
+            CpuLoadPercent = LatestValid(state.CpuLoadPercent, tracked.CpuLoad),
+            GpuLoadPercent = LatestValid(state.GpuLoadPercent, tracked.GpuLoad)
+        });
+    }
+
+    private async ValueTask ReleaseForShutdownAsync()
+    {
+        await _iterationGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        try
+        {
+            if (!_lightingAcquired)
+            {
+                return;
+            }
+
+            try
+            {
+                await _lightingBackend.ReleaseAsync(CancellationToken.None).ConfigureAwait(false);
+                SetLightingAcquired(false);
+            }
+            catch (Exception exception)
+            {
+                LogError("lighting-release", exception);
+            }
+        }
+        finally
+        {
+            _iterationGate.Release();
+        }
+    }
+
+    private void SetLightingAcquired(bool acquired)
+    {
+        _lightingAcquired = acquired;
+        UpdateState(state => state with { IsLightingAcquired = acquired });
+    }
+
+    private void UpdateState(Func<ControllerRuntimeState, ControllerRuntimeState> update)
+    {
+        lock (_stateGate)
+        {
+            _state = update(_state);
+        }
+    }
+
+    private MetricTracker CreateTemperatureTracker(TimeSpan timeConstant, TimeSpan holdDuration) => new(
+        timeConstant,
+        holdDuration,
+        _config.RecoverySampleCount,
+        TelemetryMetricRanges.MinimumTemperatureC,
+        TelemetryMetricRanges.MaximumTemperatureC);
+
+    private MetricTracker CreateLoadTracker(TimeSpan timeConstant, TimeSpan holdDuration) => new(
+        timeConstant,
+        holdDuration,
+        _config.RecoverySampleCount,
+        TelemetryMetricRanges.MinimumLoadPercent,
+        TelemetryMetricRanges.MaximumLoadPercent);
+
+    private static bool IsCritical(double? value, double threshold) => value is not null && value >= threshold;
+
+    private static double? LatestValid(double? previousValue, TrackedMetric metric) =>
+        metric.Status == MetricStatus.Valid && metric.Value is not null ? metric.Value : previousValue;
+
+    private static string ConflictNotificationKey(string processName) =>
+        $"conflict:{Path.GetFileNameWithoutExtension(processName).ToLowerInvariant()}";
+
+    private void LogError(string eventName, Exception exception) =>
+        _logger.LogError(eventName, exception.GetType().Name);
+}
