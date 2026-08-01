@@ -1,0 +1,184 @@
+using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using RgbTelemetryController.Core.Configuration;
+
+namespace RgbTelemetryController.App.Configuration;
+
+public sealed class JsonConfigStore
+{
+    private const string ConfigFileName = "config.json";
+    private readonly string _configPath;
+    private readonly string _temporaryPath;
+    private readonly TimeProvider _timeProvider;
+    private readonly JsonSerializerOptions _jsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        WriteIndented = true,
+        Converters = { new JsonStringEnumConverter() }
+    };
+
+    public JsonConfigStore(string directoryPath, TimeProvider timeProvider)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(directoryPath);
+        ArgumentNullException.ThrowIfNull(timeProvider);
+
+        _configPath = Path.Combine(directoryPath, ConfigFileName);
+        _temporaryPath = Path.Combine(directoryPath, $"{ConfigFileName}.tmp");
+        _timeProvider = timeProvider;
+    }
+
+    public async Task<ControllerConfig> LoadOrCreateAsync(CancellationToken cancellationToken)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(_configPath)!);
+
+        if (!File.Exists(_configPath))
+        {
+            var defaults = ControllerConfig.CreateDefault();
+            await SaveAsync(defaults, cancellationToken);
+            return defaults;
+        }
+
+        try
+        {
+            var (config, migrated) = await LoadAsync(cancellationToken);
+            if (migrated)
+            {
+                await SaveAsync(config, cancellationToken);
+            }
+
+            return config;
+        }
+        catch (JsonException)
+        {
+            return await ReplaceInvalidConfigurationAsync(cancellationToken);
+        }
+        catch (ArgumentException)
+        {
+            return await ReplaceInvalidConfigurationAsync(cancellationToken);
+        }
+        catch (InvalidOperationException)
+        {
+            return await ReplaceInvalidConfigurationAsync(cancellationToken);
+        }
+        catch (NotSupportedException)
+        {
+            return await ReplaceInvalidConfigurationAsync(cancellationToken);
+        }
+    }
+
+    public async Task SaveAsync(ControllerConfig config, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        config.Validate();
+        Directory.CreateDirectory(Path.GetDirectoryName(_configPath)!);
+
+        try
+        {
+            await using (var stream = new FileStream(
+                _temporaryPath,
+                FileMode.Create,
+                FileAccess.Write,
+                FileShare.None,
+                bufferSize: 4096,
+                FileOptions.Asynchronous | FileOptions.WriteThrough))
+            {
+                await JsonSerializer.SerializeAsync(stream, config, _jsonOptions, cancellationToken);
+                await stream.FlushAsync(cancellationToken);
+                stream.Flush(flushToDisk: true);
+            }
+
+            File.Move(_temporaryPath, _configPath, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(_temporaryPath))
+            {
+                File.Delete(_temporaryPath);
+            }
+        }
+    }
+
+    private async Task<(ControllerConfig Config, bool Migrated)> LoadAsync(CancellationToken cancellationToken)
+    {
+        await using var stream = new FileStream(
+            _configPath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.Read,
+            bufferSize: 4096,
+            FileOptions.Asynchronous);
+        using var document = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken);
+
+        if (document.RootElement.ValueKind != JsonValueKind.Object)
+        {
+            throw new JsonException("The configuration root must be an object.");
+        }
+
+        var sourceVersion = GetSourceVersion(document.RootElement);
+        if (sourceVersion < 0 || sourceVersion > ControllerConfig.CurrentSchemaVersion)
+        {
+            throw new InvalidOperationException("The configuration schema version is unsupported.");
+        }
+
+        var config = document.RootElement.Deserialize<ControllerConfig>(_jsonOptions)
+            ?? throw new JsonException("The configuration is empty.");
+
+        var migrated = sourceVersion == 0;
+        if (migrated)
+        {
+            config = config with { SchemaVersion = ControllerConfig.CurrentSchemaVersion };
+        }
+
+        config.Validate();
+        return (config, migrated);
+    }
+
+    private async Task<ControllerConfig> ReplaceInvalidConfigurationAsync(CancellationToken cancellationToken)
+    {
+        MoveInvalidConfigurationToBackup();
+        var defaults = ControllerConfig.CreateDefault();
+        await SaveAsync(defaults, cancellationToken);
+        return defaults;
+    }
+
+    private void MoveInvalidConfigurationToBackup()
+    {
+        var timestamp = _timeProvider.GetUtcNow().ToUniversalTime()
+            .ToString("yyyyMMdd'T'HHmmssfffffff'Z'", CultureInfo.InvariantCulture);
+        var backupPath = Path.Combine(Path.GetDirectoryName(_configPath)!, $"config.invalid-{timestamp}.json");
+        var suffix = 0;
+
+        while (true)
+        {
+            var candidate = suffix == 0
+                ? backupPath
+                : Path.Combine(
+                    Path.GetDirectoryName(_configPath)!,
+                    $"config.invalid-{timestamp}-{suffix}.json");
+
+            try
+            {
+                File.Move(_configPath, candidate);
+                return;
+            }
+            catch (IOException) when (File.Exists(_configPath) && File.Exists(candidate))
+            {
+                suffix++;
+            }
+        }
+    }
+
+    private static int GetSourceVersion(JsonElement root)
+    {
+        foreach (var property in root.EnumerateObject())
+        {
+            if (string.Equals(property.Name, nameof(ControllerConfig.SchemaVersion), StringComparison.OrdinalIgnoreCase))
+            {
+                return property.Value.GetInt32();
+            }
+        }
+
+        return 0;
+    }
+}
