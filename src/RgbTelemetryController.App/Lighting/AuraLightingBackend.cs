@@ -33,6 +33,8 @@ public sealed class AuraLightingBackend : ILightingBackend
 
     private readonly Func<IAuraSdkFacade> _facadeFactory;
     private readonly AuraStaWorker _worker;
+    private readonly Action? _beforeAcquireAdmission;
+    private readonly Action? _afterAcquireAdmission;
     private IAuraSdkFacade? _facade;
     private bool _acquired;
     private bool _devicesValidated;
@@ -42,16 +44,24 @@ public sealed class AuraLightingBackend : ILightingBackend
     {
     }
 
-    internal AuraLightingBackend(Func<IAuraSdkFacade> facadeFactory)
+    internal AuraLightingBackend(
+        Func<IAuraSdkFacade> facadeFactory,
+        Action? beforeAcquireAdmission = null,
+        Action? afterAcquireAdmission = null)
     {
         ArgumentNullException.ThrowIfNull(facadeFactory);
         _facadeFactory = facadeFactory;
+        _beforeAcquireAdmission = beforeAcquireAdmission;
+        _afterAcquireAdmission = afterAcquireAdmission;
         _worker = new AuraStaWorker();
     }
 
     public ValueTask AcquireAsync(CancellationToken cancellationToken)
     {
-        return _worker.InvokeAsync(AcquireCore, cancellationToken);
+        _beforeAcquireAdmission?.Invoke();
+        var operation = _worker.InvokeAsync(AcquireCore, cancellationToken);
+        _afterAcquireAdmission?.Invoke();
+        return operation;
     }
 
     public ValueTask<IReadOnlyList<LightingDevice>> EnumerateAsync(CancellationToken cancellationToken)

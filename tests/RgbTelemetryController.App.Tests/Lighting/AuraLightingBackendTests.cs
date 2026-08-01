@@ -163,61 +163,77 @@ public sealed class AuraLightingBackendTests
     [Fact]
     public async Task Worker_terminal_cleanup_drains_accepted_work_and_closes_admission_atomically()
     {
-        await using var worker = new AuraStaWorker();
+        var worker = new AuraStaWorker();
         using var workStarted = new ManualResetEventSlim();
         using var releaseWork = new ManualResetEventSlim();
         var order = new ConcurrentQueue<string>();
 
-        var first = worker.InvokeAsync(
-            () =>
-            {
-                order.Enqueue("first-started");
-                workStarted.Set();
-                releaseWork.Wait();
-                order.Enqueue("first-finished");
-            },
-            CancellationToken.None).AsTask();
-        Assert.True(workStarted.Wait(TimeSpan.FromSeconds(5)));
-        var second = worker.InvokeAsync(() => order.Enqueue("second"), CancellationToken.None).AsTask();
+        try
+        {
+            var first = worker.InvokeAsync(
+                () =>
+                {
+                    order.Enqueue("first-started");
+                    workStarted.Set();
+                    releaseWork.Wait();
+                    order.Enqueue("first-finished");
+                },
+                CancellationToken.None).AsTask();
+            Assert.True(workStarted.Wait(TimeSpan.FromSeconds(5)));
+            var second = worker.InvokeAsync(() => order.Enqueue("second"), CancellationToken.None).AsTask();
 
-        var stopped = worker.StopAsync(() => order.Enqueue("cleanup")).AsTask();
-        var rejected = worker.InvokeAsync(() => order.Enqueue("late"), CancellationToken.None).AsTask();
-        releaseWork.Set();
+            var stopped = worker.StopAsync(() => order.Enqueue("cleanup")).AsTask();
+            var rejected = worker.InvokeAsync(() => order.Enqueue("late"), CancellationToken.None).AsTask();
+            releaseWork.Set();
 
-        await first;
-        await second;
-        await stopped;
-        await Assert.ThrowsAsync<ObjectDisposedException>(() => rejected);
-        await worker.StopAsync(() => order.Enqueue("duplicate-cleanup"));
-        Assert.Equal(["first-started", "first-finished", "second", "cleanup"], order);
+            await first.WaitAsync(TimeSpan.FromSeconds(5));
+            await second.WaitAsync(TimeSpan.FromSeconds(5));
+            await stopped.WaitAsync(TimeSpan.FromSeconds(5));
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => rejected);
+            await worker.StopAsync(() => order.Enqueue("duplicate-cleanup"));
+            Assert.Equal(["first-started", "first-finished", "second", "cleanup"], order);
+        }
+        finally
+        {
+            releaseWork.Set();
+            await worker.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        }
     }
 
     [Fact]
     public async Task Worker_cancels_queued_work_without_running_it_and_still_stops()
     {
-        await using var worker = new AuraStaWorker();
+        var worker = new AuraStaWorker();
         using var workStarted = new ManualResetEventSlim();
         using var releaseWork = new ManualResetEventSlim();
         using var cancellation = new CancellationTokenSource();
         var queuedWorkRan = false;
 
-        var first = worker.InvokeAsync(
-            () =>
-            {
-                workStarted.Set();
-                releaseWork.Wait();
-            },
-            CancellationToken.None).AsTask();
-        Assert.True(workStarted.Wait(TimeSpan.FromSeconds(5)));
-        var canceled = worker.InvokeAsync(() => queuedWorkRan = true, cancellation.Token).AsTask();
-        cancellation.Cancel();
-        var stopped = worker.DisposeAsync().AsTask();
-        releaseWork.Set();
+        try
+        {
+            var first = worker.InvokeAsync(
+                () =>
+                {
+                    workStarted.Set();
+                    releaseWork.Wait();
+                },
+                CancellationToken.None).AsTask();
+            Assert.True(workStarted.Wait(TimeSpan.FromSeconds(5)));
+            var canceled = worker.InvokeAsync(() => queuedWorkRan = true, cancellation.Token).AsTask();
+            cancellation.Cancel();
+            var stopped = worker.DisposeAsync().AsTask();
+            releaseWork.Set();
 
-        await first;
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceled);
-        await stopped;
-        Assert.False(queuedWorkRan);
+            await first.WaitAsync(TimeSpan.FromSeconds(5));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceled);
+            await stopped.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(queuedWorkRan);
+        }
+        finally
+        {
+            releaseWork.Set();
+            await worker.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        }
     }
 
     [Fact]
@@ -268,16 +284,89 @@ public sealed class AuraLightingBackendTests
             });
         var backend = new AuraLightingBackend(() => fake);
 
-        var acceptedAcquire = backend.AcquireAsync(CancellationToken.None).AsTask();
-        Assert.True(acquireStarted.Wait(TimeSpan.FromSeconds(5)));
-        var disposal = backend.DisposeAsync().AsTask();
-        var rejectedAcquire = backend.AcquireAsync(CancellationToken.None).AsTask();
-        releaseAcquire.Set();
+        try
+        {
+            var acceptedAcquire = backend.AcquireAsync(CancellationToken.None).AsTask();
+            Assert.True(acquireStarted.Wait(TimeSpan.FromSeconds(5)));
+            var disposal = backend.DisposeAsync().AsTask();
+            var rejectedAcquire = backend.AcquireAsync(CancellationToken.None).AsTask();
+            releaseAcquire.Set();
 
-        await acceptedAcquire;
-        await disposal;
-        await Assert.ThrowsAsync<ObjectDisposedException>(() => rejectedAcquire);
-        Assert.Equal(["Acquire", "Release", "Dispose"], fake.Lifecycle);
+            await acceptedAcquire.WaitAsync(TimeSpan.FromSeconds(5));
+            await disposal.WaitAsync(TimeSpan.FromSeconds(5));
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => rejectedAcquire);
+            Assert.Equal(["Acquire", "Release", "Dispose"], fake.Lifecycle);
+        }
+        finally
+        {
+            releaseAcquire.Set();
+            await backend.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    [Fact]
+    public async Task Backend_dispose_rejects_an_acquire_paused_before_worker_admission()
+    {
+        using var staleAcquirePaused = new ManualResetEventSlim();
+        using var releaseStaleAcquire = new ManualResetEventSlim();
+        using var admissionAttempted = new ManualResetEventSlim();
+        using var cleanupStarted = new ManualResetEventSlim();
+        using var releaseCleanup = new ManualResetEventSlim();
+        var pauseAcquire = false;
+        var facadesCreated = 0;
+        IAuraSdkFacade CreateFacade()
+        {
+            var creationNumber = Interlocked.Increment(ref facadesCreated);
+            return new FakeAuraSdkFacade(
+                ExpectedDevices,
+                releaseAction: creationNumber == 1
+                    ? () =>
+                    {
+                        cleanupStarted.Set();
+                        releaseCleanup.Wait();
+                    }
+                    : null);
+        }
+
+        var backend = new AuraLightingBackend(
+            CreateFacade,
+            beforeAcquireAdmission: () =>
+            {
+                if (!Volatile.Read(ref pauseAcquire))
+                {
+                    return;
+                }
+
+                staleAcquirePaused.Set();
+                releaseStaleAcquire.Wait();
+            },
+            afterAcquireAdmission: admissionAttempted.Set);
+
+        try
+        {
+            await backend.AcquireAsync(CancellationToken.None);
+            admissionAttempted.Reset();
+            Volatile.Write(ref pauseAcquire, true);
+            var staleAcquire = Task.Run(async () => await backend.AcquireAsync(CancellationToken.None));
+            Assert.True(staleAcquirePaused.Wait(TimeSpan.FromSeconds(5)));
+
+            var disposal = backend.DisposeAsync().AsTask();
+            Assert.True(cleanupStarted.Wait(TimeSpan.FromSeconds(5)));
+            releaseStaleAcquire.Set();
+            Assert.True(admissionAttempted.Wait(TimeSpan.FromSeconds(5)));
+            releaseCleanup.Set();
+
+            await Assert.ThrowsAsync<ObjectDisposedException>(
+                () => staleAcquire.WaitAsync(TimeSpan.FromSeconds(5)));
+            await disposal.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(1, Volatile.Read(ref facadesCreated));
+        }
+        finally
+        {
+            releaseStaleAcquire.Set();
+            releaseCleanup.Set();
+            await backend.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        }
     }
 
     [Fact]
@@ -326,7 +415,8 @@ public sealed class AuraLightingBackendTests
 
     private sealed class FakeAuraSdkFacade(
         IEnumerable<LightingDevice> devices,
-        Action? acquireAction = null) : IAuraSdkFacade
+        Action? acquireAction = null,
+        Action? releaseAction = null) : IAuraSdkFacade
     {
         private readonly IReadOnlyList<LightingDevice> _devices = devices.ToArray();
 
@@ -367,6 +457,7 @@ public sealed class AuraLightingBackendTests
             ObserveThread();
             ReleaseCount++;
             Lifecycle.Add("Release");
+            releaseAction?.Invoke();
         }
 
         public void Dispose()
