@@ -62,6 +62,10 @@ public sealed class NvmlClient : INvmlClient
             {
                 return false;
             }
+            catch (ExternalException)
+            {
+                return false;
+            }
         }
     }
 
@@ -92,6 +96,9 @@ public sealed class NvmlClient : INvmlClient
             {
             }
             catch (BadImageFormatException)
+            {
+            }
+            catch (ExternalException)
             {
             }
         }
