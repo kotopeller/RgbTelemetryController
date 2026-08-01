@@ -53,6 +53,51 @@ public sealed class DirectLightingBackendTests
         Assert.True(bus.Disposed);
     }
 
+    [Fact]
+    public async Task Front_colour_goes_to_the_mapped_header()
+    {
+        var bus = CreateBusWithController();
+        await using var backend = new DirectLightingBackend(() => bus);
+        await backend.AcquireAsync(CancellationToken.None);
+        bus.Writes.Clear();
+
+        var frame = new LightingFrame(
+            new RgbColor(11, 12, 13), RgbColor.Black, RgbColor.Black, RgbColor.Black, RgbColor.Black);
+        await backend.ApplyAsync(frame, Mapping, CancellationToken.None);
+
+        // Mapping.Front is Strip3, so the third header block.
+        var expectedBase = 0x8000 + (3 * 120 * 3);
+        Assert.Contains(bus.Writes, write => write.Register == 0x01 && write.Value == (byte)(expectedBase & 0xFF));
+    }
+
+    [Fact]
+    public async Task Identify_paints_the_headers_red_green_blue()
+    {
+        var bus = CreateBusWithController();
+        await using var backend = new DirectLightingBackend(() => bus);
+        await backend.AcquireAsync(CancellationToken.None);
+        bus.Writes.Clear();
+
+        await backend.IdentifyAsync(CancellationToken.None);
+
+        var data = bus.Writes.Where(write => write.Register == 0x03).Select(write => write.Value).ToArray();
+        Assert.Equal<byte[]>([255, 0, 0], data[..3]);
+        Assert.Equal<byte[]>([0, 255, 0], data[(120 * 3)..((120 * 3) + 3)]);
+        Assert.Equal<byte[]>([0, 0, 255], data[(240 * 3)..((240 * 3) + 3)]);
+    }
+
+    [Fact]
+    public async Task Enumerate_reports_the_mainboard_and_three_headers()
+    {
+        var bus = CreateBusWithController();
+        await using var backend = new DirectLightingBackend(() => bus);
+        await backend.AcquireAsync(CancellationToken.None);
+
+        var devices = await backend.EnumerateAsync(CancellationToken.None);
+
+        Assert.Equal(["Mainboard", "Header 1", "Header 2", "Header 3"], devices.Select(device => device.Name));
+    }
+
     // The fake answers the data port according to the register most recently selected on
     // that address, so the signature is seeded one character per register (see EneDiscoveryTests).
     private static FakeSmbusTransport CreateBusWithController()

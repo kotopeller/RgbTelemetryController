@@ -10,6 +10,7 @@ namespace RgbTelemetryController.App.Lighting;
 public sealed class DirectLightingBackend : ILightingBackend
 {
     private const int MainboardLedCount = 4;
+    private const int HeaderLedCount = 120;
 
     private readonly Func<ISmbusTransport> _transportFactory;
     private ISmbusTransport? _transport;
@@ -43,7 +44,13 @@ public sealed class DirectLightingBackend : ILightingBackend
     {
         cancellationToken.ThrowIfCancellationRequested();
         _ = RequireMainboard();
-        IReadOnlyList<LightingDevice> devices = [new LightingDevice("Mainboard", MainboardLedCount)];
+        IReadOnlyList<LightingDevice> devices =
+        [
+            new LightingDevice("Mainboard", MainboardLedCount),
+            new LightingDevice("Header 1", HeaderLedCount),
+            new LightingDevice("Header 2", HeaderLedCount),
+            new LightingDevice("Header 3", HeaderLedCount)
+        ];
         return ValueTask.FromResult(devices);
     }
 
@@ -55,6 +62,9 @@ public sealed class DirectLightingBackend : ILightingBackend
 
         var mainboard = RequireMainboard();
         mainboard.WriteColors(EneRegisters.Colors, Repeat(frame.Motherboard, MainboardLedCount));
+        mainboard.WriteColors(HeaderBase(mapping.Front), Repeat(frame.Front, HeaderLedCount));
+        mainboard.WriteColors(HeaderBase(mapping.WaterBlock), Repeat(frame.WaterBlock, HeaderLedCount));
+        mainboard.WriteColors(HeaderBase(mapping.Internal), Repeat(frame.Internal, HeaderLedCount));
         mainboard.Commit();
         return ValueTask.CompletedTask;
     }
@@ -62,7 +72,11 @@ public sealed class DirectLightingBackend : ILightingBackend
     public ValueTask IdentifyAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        _ = RequireMainboard();
+        var mainboard = RequireMainboard();
+        mainboard.WriteColors(HeaderBase(ArgbChannel.Strip1), Repeat(RgbColor.Red, HeaderLedCount));
+        mainboard.WriteColors(HeaderBase(ArgbChannel.Strip2), Repeat(RgbColor.Green, HeaderLedCount));
+        mainboard.WriteColors(HeaderBase(ArgbChannel.Strip3), Repeat(RgbColor.Blue, HeaderLedCount));
+        mainboard.Commit();
         return ValueTask.CompletedTask;
     }
 
@@ -71,6 +85,9 @@ public sealed class DirectLightingBackend : ILightingBackend
         cancellationToken.ThrowIfCancellationRequested();
         var mainboard = RequireMainboard();
         mainboard.WriteColors(EneRegisters.Colors, Repeat(RgbColor.Black, MainboardLedCount));
+        mainboard.WriteColors(HeaderBase(ArgbChannel.Strip1), Repeat(RgbColor.Black, HeaderLedCount));
+        mainboard.WriteColors(HeaderBase(ArgbChannel.Strip2), Repeat(RgbColor.Black, HeaderLedCount));
+        mainboard.WriteColors(HeaderBase(ArgbChannel.Strip3), Repeat(RgbColor.Black, HeaderLedCount));
         mainboard.Commit();
         return ValueTask.CompletedTask;
     }
@@ -92,6 +109,9 @@ public sealed class DirectLightingBackend : ILightingBackend
 
     private EneController RequireMainboard() =>
         _mainboard ?? throw new InvalidOperationException("The ENE lighting controller has not been acquired.");
+
+    private static ushort HeaderBase(ArgbChannel channel) =>
+        (ushort)(EneRegisters.Colors + ((int)channel * HeaderLedCount * 3));
 
     private static RgbColor[] Repeat(RgbColor color, int count)
     {
