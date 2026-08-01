@@ -21,7 +21,8 @@ function Assert-TrustedPath {
     }
 
     $currentPath = $trustedRootPath
-    $relativePath = [IO.Path]::GetRelativePath($trustedRootPath, $candidatePath)
+    # Substring, not GetRelativePath: that API is missing from Windows PowerShell 5.1.
+    $relativePath = $candidatePath.Substring([Math]::Min($rootPrefix.Length, $candidatePath.Length))
     foreach ($component in $relativePath.Split([char[]]@([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar), [StringSplitOptions]::RemoveEmptyEntries)) {
         if (Test-Path -LiteralPath $currentPath) {
             $currentItem = Get-Item -LiteralPath $currentPath -Force
