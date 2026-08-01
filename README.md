@@ -15,6 +15,7 @@
 - .NET 10 SDK для збирання (`dotnet --version` має починатися з `10.`);
 - встановлений ASUS Aura SDK COM server `aura.sdk.1`;
 - драйвер NVIDIA; NVML використовується лише як fallback, якщо LibreHardwareMonitor не надає GPU Core temperature/load;
+- встановлений [PawnIO](https://pawnio.eu/) — LibreHardwareMonitorLib 0.9.6 читає температуру Intel CPU лише через його драйвер (власного ring0-драйвера вона більше не містить). Без PawnIO CPU Package недоступний навіть із правами адміністратора, і системна температура рахується лише за GPU Core;
 - PowerShell із підвищеними правами лише для встановлення або видалення Scheduled Task.
 
 ## Збирання та перевірка

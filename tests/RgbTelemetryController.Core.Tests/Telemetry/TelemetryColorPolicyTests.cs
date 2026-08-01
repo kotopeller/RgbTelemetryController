@@ -20,10 +20,20 @@ public sealed class TelemetryColorPolicyTests
     }
 
     [Fact]
-    public void Missing_either_temperature_makes_system_zone_purple()
+    public void One_missing_temperature_still_uses_the_readable_source()
     {
         var tracked = new TrackedTelemetry(
             new(null, MetricStatus.Missing), new(60, MetricStatus.Valid),
+            new(20, MetricStatus.Valid), new(20, MetricStatus.Valid));
+
+        Assert.Equal(new RgbColor(128, 255, 0), TelemetryColorPolicy.CreateDefault().Map(tracked).SystemTemperature);
+    }
+
+    [Fact]
+    public void Both_temperatures_missing_makes_system_zone_purple()
+    {
+        var tracked = new TrackedTelemetry(
+            new(null, MetricStatus.Missing), new(null, MetricStatus.Missing),
             new(20, MetricStatus.Valid), new(20, MetricStatus.Valid));
 
         Assert.Equal(RgbColor.DimPurple, TelemetryColorPolicy.CreateDefault().Map(tracked).SystemTemperature);

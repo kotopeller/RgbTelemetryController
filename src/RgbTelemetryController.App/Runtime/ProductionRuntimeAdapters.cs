@@ -7,6 +7,8 @@ internal sealed class ProcessSnapshotSource : IProcessSnapshotSource
     private static readonly string[] ApprovedConflictNames =
     [
         "iCUE",
+        // iCUE drives ASUS lighting from this host process even when the main window is closed.
+        "iCUEDevicePluginHost",
         "Aura",
         "ArmouryCrate"
     ];

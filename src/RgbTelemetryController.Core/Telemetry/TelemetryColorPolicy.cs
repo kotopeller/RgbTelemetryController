@@ -42,12 +42,11 @@ public sealed class TelemetryColorPolicy
 
     private RgbColor MapSystemTemperature(TrackedMetric cpuPackage, TrackedMetric gpuCore)
     {
-        if (IsMissing(cpuPackage) || IsMissing(gpuCore))
-        {
-            return RgbColor.DimPurple;
-        }
-
-        return _temperatureGradient.Map(Math.Max(cpuPackage.Value!.Value, gpuCore.Value!.Value));
+        // The maximum of whichever sources are readable; purple only when both are gone.
+        var cpu = IsMissing(cpuPackage) ? null : cpuPackage.Value;
+        var gpu = IsMissing(gpuCore) ? null : gpuCore.Value;
+        var temperature = cpu is null || gpu is null ? cpu ?? gpu : Math.Max(cpu.Value, gpu.Value);
+        return temperature is null ? RgbColor.DimPurple : _temperatureGradient.Map(temperature.Value);
     }
 
     private RgbColor MapLoad(TrackedMetric load) =>

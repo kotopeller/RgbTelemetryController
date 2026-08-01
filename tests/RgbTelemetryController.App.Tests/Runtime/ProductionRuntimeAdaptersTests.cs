@@ -5,7 +5,7 @@ namespace RgbTelemetryController.App.Tests.Runtime;
 public sealed class ProductionRuntimeAdaptersTests
 {
     [Fact]
-    public void Process_snapshot_queries_only_the_three_approved_conflict_names()
+    public void Process_snapshot_queries_only_the_approved_conflict_names()
     {
         var queried = new List<string>();
         var source = new ProcessSnapshotSource(name =>
@@ -16,7 +16,7 @@ public sealed class ProductionRuntimeAdaptersTests
 
         var running = source.GetProcessNames();
 
-        Assert.Equal(["iCUE", "Aura", "ArmouryCrate"], queried);
+        Assert.Equal(["iCUE", "iCUEDevicePluginHost", "Aura", "ArmouryCrate"], queried);
         Assert.Equal(["iCUE"], running);
     }
 

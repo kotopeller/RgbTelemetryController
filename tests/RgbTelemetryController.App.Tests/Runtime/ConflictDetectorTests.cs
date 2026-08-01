@@ -6,8 +6,8 @@ public sealed class ConflictDetectorTests
 {
     [Theory]
     [InlineData("iCUE")]
+    [InlineData("iCUEDevicePluginHost")]
     [InlineData("Aura")]
-    [InlineData("LightingService")]
     [InlineData("ArmouryCrate")]
     public void Known_rgb_process_is_a_conflict(string name)
     {
@@ -22,7 +22,6 @@ public sealed class ConflictDetectorTests
     [InlineData("auraservice.EXE")]
     [InlineData("AuraCreator.exe")]
     [InlineData("AuraWallpaperService.exe")]
-    [InlineData("lightingservice.exe")]
     [InlineData("ArmouryCrate.Service.exe")]
     public void Conflict_matching_uses_executable_base_names_case_insensitively(string name)
     {
@@ -33,6 +32,7 @@ public sealed class ConflictDetectorTests
 
     [Theory]
     [InlineData("RgbTelemetryController")]
+    [InlineData("LightingService")]
     [InlineData("NotiCUE")]
     [InlineData("Aurora")]
     [InlineData("MyAuraHelper")]
