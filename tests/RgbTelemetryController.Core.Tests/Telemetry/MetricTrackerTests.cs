@@ -41,6 +41,20 @@ public sealed class MetricTrackerTests
     }
 
     [Fact]
+    public void Missing_value_during_recovery_stays_missing_without_exposing_the_candidate()
+    {
+        var tracker = CreateTracker();
+        tracker.Update(40, Start, false);
+        tracker.Update(null, Start.AddSeconds(11), false);
+        Assert.Equal(MetricStatus.Missing, tracker.Update(50, Start.AddSeconds(12), false).Status);
+
+        var result = tracker.Update(null, Start.AddSeconds(13), false);
+
+        Assert.Equal(MetricStatus.Missing, result.Status);
+        Assert.Null(result.Value);
+    }
+
+    [Fact]
     public void Critical_sample_bypasses_smoothing()
     {
         var tracker = CreateTracker();
@@ -74,6 +88,35 @@ public sealed class MetricTrackerTests
         Assert.Equal(MetricStatus.Missing, result.Status);
         Assert.Null(result.Value);
     }
+
+    [Fact]
+    public void Out_of_range_value_follows_the_missing_value_path()
+    {
+        var tracker = new MetricTracker(
+            TimeSpan.FromSeconds(1.5),
+            TimeSpan.FromSeconds(10),
+            2,
+            TelemetryMetricRanges.MinimumLoadPercent,
+            TelemetryMetricRanges.MaximumLoadPercent);
+        tracker.Update(40, Start, false);
+
+        var result = tracker.Update(101, Start.AddSeconds(11), false);
+
+        Assert.Equal(MetricStatus.Missing, result.Status);
+        Assert.Null(result.Value);
+    }
+
+    [Theory]
+    [InlineData(double.NaN, 100)]
+    [InlineData(0, double.PositiveInfinity)]
+    [InlineData(100, 0)]
+    public void Constructor_rejects_invalid_admissible_ranges(double minimumValue, double maximumValue) =>
+        Assert.Throws<ArgumentOutOfRangeException>(() => new MetricTracker(
+            TimeSpan.FromSeconds(1.5),
+            TimeSpan.FromSeconds(10),
+            2,
+            minimumValue,
+            maximumValue));
 
     private static MetricTracker CreateTracker() =>
         new(TimeSpan.FromSeconds(1.5), TimeSpan.FromSeconds(10), 2);
