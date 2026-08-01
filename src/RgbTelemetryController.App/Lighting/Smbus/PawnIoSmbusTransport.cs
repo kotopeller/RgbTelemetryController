@@ -19,6 +19,9 @@ public sealed class PawnIoSmbusTransport : ISmbusTransport
         "PawnIO is not available. Install it from https://pawnio.eu/ and retry.";
     private const string ModuleNotAvailableMessage =
         "The SmbusI801 PawnIO module could not be loaded. Install PawnIO from https://pawnio.eu/ and retry.";
+    private const string ControllerNotFoundMessage =
+        "PawnIO could not identify a supported SMBus controller. Install PawnIO from https://pawnio.eu/ and retry.";
+    private const string IdentityFunction = "ioctl_identity";
 
     // SmbusI801 module protocol, decoded from a known-good caller (RAMSPDToolkit's
     // SMBusPawnIO.I2CSMBusXfer, which drives the same PawnIO executor) rather than guessed.
@@ -69,6 +72,12 @@ public sealed class PawnIoSmbusTransport : ISmbusTransport
                 throw new InvalidOperationException(ModuleNotAvailableMessage);
             }
 
+            // The module must run its own PCI discovery of the I801 SMBus controller before
+            // any transfer, or every ioctl_smbus_xfer fails uniformly with ERROR_NO_SUCH_DEVICE
+            // regardless of slave address - matches the known-good caller (RAMSPDToolkit's
+            // SMBusPawnIO), which runs this unconditionally right after loading the module.
+            Identify(handle);
+
             var busMutex = new Mutex(false, MutexName);
             owned = true; // ownership of handle now transfers to the returned instance
             return new PawnIoSmbusTransport(handle, busMutex);
@@ -96,6 +105,29 @@ public sealed class PawnIoSmbusTransport : ISmbusTransport
         using var buffer = new MemoryStream();
         stream.CopyTo(buffer);
         return buffer.ToArray();
+    }
+
+    // ioctl_identity output layout (from the known-good caller; not consumed here since we
+    // only need discovery to have happened, but named for future diagnostics):
+    //   out[0] = device name, 8 packed ASCII bytes
+    //   out[1] = unused/undecoded by the known-good caller
+    //   out[2] = PCI vendor/device/subsystem-vendor/subsystem-device, four packed 16-bit fields
+    private static void Identify(IntPtr handle)
+    {
+        var input = new ulong[1];
+        var output = new ulong[3];
+        var hr = NativeMethods.pawnio_execute(
+            handle,
+            IdentityFunction,
+            input,
+            (UIntPtr)(uint)input.Length,
+            output,
+            (UIntPtr)(uint)output.Length,
+            out _);
+        if (hr < 0)
+        {
+            throw new InvalidOperationException(ControllerNotFoundMessage);
+        }
     }
 
     public void WriteByte(byte address, byte register, byte value)
