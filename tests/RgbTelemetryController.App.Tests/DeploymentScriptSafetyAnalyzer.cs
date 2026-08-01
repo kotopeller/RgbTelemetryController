@@ -12,6 +12,121 @@ internal static class DeploymentScriptSafetyAnalyzer
 {
     private const string TrustedRootVariable = "localAppDataPath";
 
+    private static readonly IReadOnlyDictionary<string, string> FilesystemMutationAliases =
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["del"] = "Remove-Item",
+            ["erase"] = "Remove-Item",
+            ["rd"] = "Remove-Item",
+            ["ri"] = "Remove-Item",
+            ["rm"] = "Remove-Item",
+            ["rmdir"] = "Remove-Item",
+            ["mi"] = "Move-Item",
+            ["move"] = "Move-Item",
+            ["mv"] = "Move-Item",
+            ["ni"] = "New-Item",
+            ["copy"] = "Copy-Item",
+            ["cp"] = "Copy-Item",
+            ["cpi"] = "Copy-Item",
+        };
+
+    private static readonly HashSet<string> ForbiddenDynamicCommands = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Invoke-Expression",
+        "iex",
+        "Start-Process",
+        "saps",
+        "start",
+    };
+
+    private static readonly HashSet<string> ShellHostCommands = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "cmd",
+        "cmd.exe",
+        "powershell",
+        "powershell.exe",
+        "pwsh",
+        "pwsh.exe",
+    };
+
+    private static readonly HashSet<string> FilesystemMutationMembers = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "AppendAllLines",
+        "AppendAllLinesAsync",
+        "AppendAllText",
+        "AppendAllTextAsync",
+        "AppendText",
+        "Copy",
+        "CopyTo",
+        "Create",
+        "CreateAsSymbolicLink",
+        "CreateDirectory",
+        "CreateHardLink",
+        "CreateSubdirectory",
+        "CreateSymbolicLink",
+        "CreateText",
+        "Decrypt",
+        "Delete",
+        "DeleteDirectory",
+        "DeleteFile",
+        "Encrypt",
+        "ExtractToDirectory",
+        "ExtractToFile",
+        "Move",
+        "MoveTo",
+        "Open",
+        "OpenHandle",
+        "OpenWrite",
+        "Replace",
+        "SetAccessControl",
+        "SetAttributes",
+        "SetCreationTime",
+        "SetCreationTimeUtc",
+        "SetCurrentDirectory",
+        "SetLastAccessTime",
+        "SetLastAccessTimeUtc",
+        "SetLastWriteTime",
+        "SetLastWriteTimeUtc",
+        "SetLength",
+        "SetUnixFileMode",
+        "Write",
+        "WriteAllBytes",
+        "WriteAllBytesAsync",
+        "WriteAllLines",
+        "WriteAllLinesAsync",
+        "WriteAllText",
+        "WriteAllTextAsync",
+        "WriteAsync",
+        "WriteByte",
+    };
+
+    private static readonly CommandParameterRule[] NewItemParameters =
+    [
+        new("ItemType", RequiresArgument: true),
+        new("Path", RequiresArgument: true),
+        new("Force", RequiresArgument: false),
+    ];
+
+    private static readonly CommandParameterRule[] CopyItemParameters =
+    [
+        new("Destination", RequiresArgument: true),
+        new("Recurse", RequiresArgument: false),
+        new("Force", RequiresArgument: false),
+    ];
+
+    private static readonly CommandParameterRule[] MoveItemParameters =
+    [
+        new("LiteralPath", RequiresArgument: true),
+        new("Destination", RequiresArgument: true),
+    ];
+
+    private static readonly CommandParameterRule[] RemoveItemParameters =
+    [
+        new("LiteralPath", RequiresArgument: true),
+        new("Recurse", RequiresArgument: false),
+        new("Force", RequiresArgument: false),
+    ];
+
     private static readonly MoveRule[] InstallMoveRules =
     [
         new("stagingDir", "installDir", "stagingMoved", 2),
@@ -63,15 +178,32 @@ internal static class DeploymentScriptSafetyAnalyzer
         List<string> findings)
     {
         var occurrences = rules.ToDictionary(rule => rule, _ => 0);
-        var moves = ast.FindAll(
-                node => node is InvokeMemberExpressionAst invocation && IsDirectoryMove(invocation),
+        var invocations = ast.FindAll(
+                node => node is InvokeMemberExpressionAst,
                 searchNestedScriptBlocks: true)
             .Cast<InvokeMemberExpressionAst>();
 
-        foreach (var move in moves)
+        foreach (var invocation in invocations)
         {
-            var line = move.Extent.StartLineNumber;
-            if (!TryGetExactDirectoryMove(move, out var source, out var destination))
+            var line = invocation.Extent.StartLineNumber;
+            if (invocation.Member is not StringConstantExpressionAst member)
+            {
+                findings.Add($"Line {line}: dynamic member invocation is forbidden in deployment scripts.");
+                continue;
+            }
+
+            if (!FilesystemMutationMembers.Contains(member.Value))
+            {
+                continue;
+            }
+
+            if (!string.Equals(member.Value, "Move", StringComparison.OrdinalIgnoreCase))
+            {
+                findings.Add($"Line {line}: filesystem-mutating member {member.Value} is forbidden.");
+                continue;
+            }
+
+            if (!TryGetExactDirectoryMove(invocation, out var source, out var destination))
             {
                 findings.Add($"Line {line}: Directory.Move must be an exact two-variable System.IO.Directory transition statement.");
                 continue;
@@ -86,7 +218,7 @@ internal static class DeploymentScriptSafetyAnalyzer
             }
 
             occurrences[rule]++;
-            if (!TryGetStatementSequence(move, out var statements, out var statementIndex) ||
+            if (!TryGetStatementSequence(invocation, out var statements, out var statementIndex) ||
                 statementIndex < 2 ||
                 statementIndex + 2 >= statements.Count ||
                 !IsExactAudit(statements[statementIndex - 2], "Assert-NoReparseTree", source) ||
@@ -113,33 +245,72 @@ internal static class DeploymentScriptSafetyAnalyzer
     {
         var creationOccurrences = creationRules.ToDictionary(rule => rule, _ => 0);
         var removalOccurrences = removalRules.ToDictionary(rule => rule, _ => 0);
-        var recursiveCopyCount = 0;
+        var copyItemCount = 0;
 
         var commands = ast.FindAll(node => node is CommandAst, searchNestedScriptBlocks: true).Cast<CommandAst>();
         foreach (var command in commands)
         {
             var commandName = command.GetCommandName();
+            if (string.IsNullOrWhiteSpace(commandName))
+            {
+                findings.Add($"Line {command.Extent.StartLineNumber}: dynamic command invocation is forbidden.");
+                continue;
+            }
+
+            var commandLeafName = GetCommandLeafName(commandName);
+            if (FilesystemMutationAliases.TryGetValue(commandLeafName, out var canonicalAliasTarget))
+            {
+                findings.Add(
+                    $"Line {command.Extent.StartLineNumber}: filesystem mutation alias {commandLeafName} is forbidden; " +
+                    $"use {canonicalAliasTarget}.");
+                continue;
+            }
+
+            if (ForbiddenDynamicCommands.Contains(commandLeafName))
+            {
+                findings.Add($"Line {command.Extent.StartLineNumber}: dynamic command {commandLeafName} is forbidden.");
+                continue;
+            }
+
+            if (ShellHostCommands.Contains(commandLeafName))
+            {
+                findings.Add($"Line {command.Extent.StartLineNumber}: shell host invocation {commandLeafName} is forbidden.");
+                continue;
+            }
+
+            if (!CommandEquals(commandName, commandLeafName) && IsCanonicalMutationCommand(commandLeafName))
+            {
+                findings.Add(
+                    $"Line {command.Extent.StartLineNumber}: qualified filesystem mutation command {commandName} is forbidden; " +
+                    $"use {commandLeafName} exactly.");
+                continue;
+            }
+
             if (CommandEquals(commandName, "Move-Item"))
             {
+                ValidateMutationCommand(command, "Move-Item", MoveItemParameters, findings);
                 findings.Add($"Line {command.Extent.StartLineNumber}: Move-Item is forbidden for directory deployment.");
                 continue;
             }
 
             if (CommandEquals(commandName, "New-Item"))
             {
+                ValidateMutationCommand(command, "New-Item", NewItemParameters, findings);
                 AnalyzeDirectoryCreation(command, creationRules, creationOccurrences, findings);
                 continue;
             }
 
-            if (CommandEquals(commandName, "Remove-Item") && ContainsParameter(command, "Recurse"))
+            if (CommandEquals(commandName, "Remove-Item"))
             {
+                ValidateMutationCommand(command, "Remove-Item", RemoveItemParameters, findings);
                 AnalyzeRecursiveRemoval(command, removalRules, removalOccurrences, findings);
                 continue;
             }
 
-            if (CommandEquals(commandName, "Copy-Item") && ContainsParameter(command, "Recurse"))
+            if (CommandEquals(commandName, "Copy-Item"))
             {
-                recursiveCopyCount++;
+                ValidateMutationCommand(command, "Copy-Item", CopyItemParameters, findings);
+                copyItemCount++;
                 AnalyzeRecursiveCopy(command, kind, findings);
             }
         }
@@ -148,9 +319,78 @@ internal static class DeploymentScriptSafetyAnalyzer
         AddCountFindings("recursive removal", removalRules, removalOccurrences, findings, rule => $"${rule.Path}");
 
         var expectedCopyCount = kind == DeploymentScriptKind.Install ? 1 : 0;
-        if (recursiveCopyCount != expectedCopyCount)
+        if (copyItemCount != expectedCopyCount)
         {
-            findings.Add($"Recursive Copy-Item occurrence count is {recursiveCopyCount}; expected {expectedCopyCount}.");
+            findings.Add($"Copy-Item occurrence count is {copyItemCount}; expected {expectedCopyCount}.");
+        }
+    }
+
+    private static void ValidateMutationCommand(
+        CommandAst command,
+        string commandName,
+        IReadOnlyList<CommandParameterRule> allowedParameters,
+        List<string> findings)
+    {
+        var line = command.Extent.StartLineNumber;
+        if (command.InvocationOperator != TokenKind.Unknown)
+        {
+            findings.Add($"Line {line}: {commandName} must be invoked directly without a call or dot operator.");
+        }
+
+        var consumedElements = new HashSet<int> { 0 };
+        var parameterOccurrences = allowedParameters.ToDictionary(rule => rule.Name, _ => 0, StringComparer.OrdinalIgnoreCase);
+
+        for (var index = 1; index < command.CommandElements.Count; index++)
+        {
+            if (command.CommandElements[index] is not CommandParameterAst parameter)
+            {
+                continue;
+            }
+
+            consumedElements.Add(index);
+            var rule = allowedParameters.SingleOrDefault(candidate =>
+                string.Equals(candidate.Name, parameter.ParameterName, StringComparison.OrdinalIgnoreCase));
+            if (rule is null)
+            {
+                findings.Add(
+                    $"Line {line}: {commandName} parameter -{parameter.ParameterName} is abbreviated or not allowlisted.");
+                continue;
+            }
+
+            parameterOccurrences[rule.Name]++;
+            if (rule.RequiresArgument)
+            {
+                if (parameter.Argument is null)
+                {
+                    if (index + 1 < command.CommandElements.Count &&
+                        command.CommandElements[index + 1] is not CommandParameterAst)
+                    {
+                        consumedElements.Add(index + 1);
+                    }
+                    else
+                    {
+                        findings.Add($"Line {line}: {commandName} parameter -{rule.Name} requires an operand.");
+                    }
+                }
+            }
+            else if (parameter.Argument is not null)
+            {
+                findings.Add($"Line {line}: {commandName} switch -{rule.Name} must not have an argument.");
+            }
+        }
+
+        foreach (var parameter in parameterOccurrences.Where(pair => pair.Value > 1))
+        {
+            findings.Add($"Line {line}: {commandName} parameter -{parameter.Key} occurs more than once.");
+        }
+
+        for (var index = 1; index < command.CommandElements.Count; index++)
+        {
+            if (!consumedElements.Contains(index))
+            {
+                findings.Add(
+                    $"Line {line}: {commandName} has an unrecognized operand {command.CommandElements[index].Extent.Text}.");
+            }
         }
     }
 
@@ -245,14 +485,6 @@ internal static class DeploymentScriptSafetyAnalyzer
         }
     }
 
-    private static bool IsDirectoryMove(InvokeMemberExpressionAst invocation) =>
-        invocation.Static &&
-        invocation.Expression is TypeExpressionAst type &&
-        (string.Equals(type.TypeName.FullName, "Directory", StringComparison.OrdinalIgnoreCase) ||
-         type.TypeName.FullName.EndsWith(".Directory", StringComparison.OrdinalIgnoreCase)) &&
-        invocation.Member is StringConstantExpressionAst member &&
-        string.Equals(member.Value, "Move", StringComparison.OrdinalIgnoreCase);
-
     private static bool TryGetExactDirectoryMove(
         InvokeMemberExpressionAst invocation,
         out string source,
@@ -260,8 +492,11 @@ internal static class DeploymentScriptSafetyAnalyzer
     {
         source = string.Empty;
         destination = string.Empty;
-        if (invocation.Expression is not TypeExpressionAst type ||
+        if (!invocation.Static ||
+            invocation.Expression is not TypeExpressionAst type ||
             !string.Equals(type.TypeName.FullName, "System.IO.Directory", StringComparison.OrdinalIgnoreCase) ||
+            invocation.Member is not StringConstantExpressionAst member ||
+            !string.Equals(member.Value, "Move", StringComparison.OrdinalIgnoreCase) ||
             invocation.Arguments.Count != 2 ||
             !TryGetVariableName(invocation.Arguments[0], out source) ||
             !TryGetVariableName(invocation.Arguments[1], out destination) ||
@@ -426,10 +661,17 @@ internal static class DeploymentScriptSafetyAnalyzer
             .OfType<CommandParameterAst>()
             .Count(parameter => string.Equals(parameter.ParameterName, parameterName, StringComparison.OrdinalIgnoreCase)) == 1;
 
-    private static bool ContainsParameter(CommandAst command, string parameterName) =>
-        command.CommandElements
-            .OfType<CommandParameterAst>()
-            .Any(parameter => string.Equals(parameter.ParameterName, parameterName, StringComparison.OrdinalIgnoreCase));
+    private static string GetCommandLeafName(string commandName)
+    {
+        var separatorIndex = Math.Max(commandName.LastIndexOf('\\'), commandName.LastIndexOf('/'));
+        return separatorIndex >= 0 ? commandName[(separatorIndex + 1)..] : commandName;
+    }
+
+    private static bool IsCanonicalMutationCommand(string commandName) =>
+        CommandEquals(commandName, "New-Item") ||
+        CommandEquals(commandName, "Copy-Item") ||
+        CommandEquals(commandName, "Move-Item") ||
+        CommandEquals(commandName, "Remove-Item");
 
     private static bool CommandEquals(string? actual, string expected) =>
         string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase);
@@ -465,4 +707,6 @@ internal static class DeploymentScriptSafetyAnalyzer
     private sealed record CreationRule(string Path, int ExpectedCount) : IOccurrenceRule;
 
     private sealed record RemovalRule(string Path, int ExpectedCount, bool RequiresOwnershipAudit) : IOccurrenceRule;
+
+    private sealed record CommandParameterRule(string Name, bool RequiresArgument);
 }

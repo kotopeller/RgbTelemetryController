@@ -163,6 +163,116 @@ public sealed class DeploymentScriptSafetyTests
         Assert.NotEmpty(AnalyzeInstall(mutated));
     }
 
+    [Theory]
+    [InlineData("del -LiteralPath $unknownDir -Recurse -Force")]
+    [InlineData("erase -LiteralPath $unknownDir -Recurse -Force")]
+    [InlineData("rd -LiteralPath $unknownDir -Recurse -Force")]
+    [InlineData("ri -LiteralPath $unknownDir -Recurse -Force")]
+    [InlineData("rm -LiteralPath $unknownDir -Recurse -Force")]
+    [InlineData("rmdir -LiteralPath $unknownDir -Recurse -Force")]
+    [InlineData("mi -LiteralPath $stagingDir -Destination $installDir")]
+    [InlineData("move -LiteralPath $stagingDir -Destination $installDir")]
+    [InlineData("mv -LiteralPath $stagingDir -Destination $installDir")]
+    [InlineData("ni -ItemType Directory -Path $unknownDir")]
+    [InlineData("copy -LiteralPath $stagingDir -Destination $unknownDir -Recurse -Force")]
+    [InlineData("cp -LiteralPath $stagingDir -Destination $unknownDir -Recurse -Force")]
+    [InlineData("cpi -LiteralPath $stagingDir -Destination $unknownDir -Recurse -Force")]
+    public void Static_safety_analyzer_rejects_builtin_filesystem_mutation_aliases(string mutation)
+    {
+        var script = ReadRepositoryFile("scripts", "install.ps1");
+        var mutated = script + Environment.NewLine + mutation;
+
+        Assert.NotEmpty(AnalyzeInstall(mutated));
+    }
+
+    [Theory]
+    [InlineData("Remove-Item -LiteralPath $unknownDir -Rec -Force")]
+    [InlineData("Remove-Item -LiteralPath $unknownDir -R -Force")]
+    [InlineData("Remove-Item -LiteralPath $unknownDir -Force")]
+    [InlineData("Copy-Item -Destination $unknownDir -Rec -Force")]
+    public void Static_safety_analyzer_rejects_abbreviated_or_missing_recursive_parameters(string mutation)
+    {
+        var script = ReadRepositoryFile("scripts", "install.ps1");
+        var mutated = script + Environment.NewLine + mutation;
+
+        Assert.NotEmpty(AnalyzeInstall(mutated));
+    }
+
+    [Theory]
+    [InlineData(
+        "New-Item -ItemType Directory -Path $stagingDir | Out-Null",
+        "New-Item -ItemType Directory -Path $stagingDir -WhatIf | Out-Null")]
+    [InlineData(
+        "Copy-Item -Destination $stagingDir -Recurse -Force",
+        "Copy-Item -Destination $stagingDir -Recurse -Force -WhatIf")]
+    [InlineData(
+        "Remove-Item -LiteralPath $backupDir -Recurse -Force",
+        "Remove-Item -LiteralPath $backupDir -Recurse -Force -WhatIf")]
+    public void Static_safety_analyzer_rejects_unknown_mutation_parameters(string original, string replacement)
+    {
+        var script = ReadRepositoryFile("scripts", "install.ps1");
+        var mutated = ReplaceFirst(script, original, replacement);
+
+        Assert.NotEmpty(AnalyzeInstall(mutated));
+    }
+
+    [Fact]
+    public void Static_safety_analyzer_rejects_unrecognized_mutation_operands()
+    {
+        var script = ReadRepositoryFile("scripts", "install.ps1");
+        var mutated = ReplaceFirst(
+            script,
+            "Remove-Item -LiteralPath $backupDir -Recurse -Force",
+            "Remove-Item -LiteralPath $backupDir $unknownDir -Recurse -Force");
+
+        Assert.NotEmpty(AnalyzeInstall(mutated));
+    }
+
+    [Fact]
+    public void Static_safety_analyzer_rejects_a_type_indirected_directory_move()
+    {
+        var script = ReadRepositoryFile("scripts", "install.ps1");
+        var mutated = script + Environment.NewLine + "$directoryType::Move($stagingDir, $installDir)";
+
+        Assert.NotEmpty(AnalyzeInstall(mutated));
+    }
+
+    [Fact]
+    public void Static_safety_analyzer_rejects_a_dynamic_member_invocation()
+    {
+        var script = ReadRepositoryFile("scripts", "install.ps1");
+        var mutated = script + Environment.NewLine + "[System.IO.Directory]::$member($stagingDir, $installDir)";
+
+        Assert.NotEmpty(AnalyzeInstall(mutated));
+    }
+
+    [Theory]
+    [InlineData("[System.IO.File]::Delete($installDir)")]
+    [InlineData("[System.IO.File]::Copy($installDir, $backupDir)")]
+    [InlineData("[System.IO.Directory]::CreateDirectory($installDir)")]
+    [InlineData("(Get-Item -LiteralPath $installDir).MoveTo($backupDir)")]
+    public void Static_safety_analyzer_rejects_other_filesystem_mutating_members(string mutation)
+    {
+        var script = ReadRepositoryFile("scripts", "install.ps1");
+        var mutated = script + Environment.NewLine + mutation;
+
+        Assert.NotEmpty(AnalyzeInstall(mutated));
+    }
+
+    [Theory]
+    [InlineData("Invoke-Expression 'Remove-Item -LiteralPath $unknownDir -Recurse -Force'")]
+    [InlineData("iex 'Remove-Item -LiteralPath $unknownDir -Recurse -Force'")]
+    [InlineData("$mutationCommand = 'Remove-Item'\n& $mutationCommand -LiteralPath $unknownDir -Recurse -Force")]
+    [InlineData("Start-Process -FilePath 'powershell.exe' -ArgumentList '-Command', 'Remove-Item -LiteralPath $unknownDir -Recurse -Force'")]
+    [InlineData("Start-Process 'cmd.exe' -ArgumentList '/c', 'rmdir $unknownDir /s /q'")]
+    public void Static_safety_analyzer_rejects_dynamic_mutation_routes(string mutation)
+    {
+        var script = ReadRepositoryFile("scripts", "install.ps1");
+        var mutated = script + Environment.NewLine + mutation;
+
+        Assert.NotEmpty(AnalyzeInstall(mutated));
+    }
+
     private static IReadOnlyList<string> AnalyzeInstall(string script) =>
         DeploymentScriptSafetyAnalyzer.FindUnsafeDeploymentSequences(script, DeploymentScriptKind.Install);
 
