@@ -30,7 +30,9 @@ public sealed class ConflictDetector(IProcessSnapshotSource processSnapshotSourc
     }
 
     private static bool IsKnownConflict(string executableBaseName) =>
-        // LightingService.exe is the AURA Service that aura.sdk.1 itself runs on: never a conflict.
+        // Anything that drives the board's controller fights our own frames. LightingService.exe
+        // is the AURA Service: it used to be our backend, and is now simply a competitor.
+        executableBaseName.StartsWith("LightingService", StringComparison.OrdinalIgnoreCase) ||
         executableBaseName.StartsWith("iCUE", StringComparison.OrdinalIgnoreCase) ||
         executableBaseName.StartsWith("ArmouryCrate", StringComparison.OrdinalIgnoreCase) ||
         executableBaseName.Equals("Aura", StringComparison.OrdinalIgnoreCase) ||

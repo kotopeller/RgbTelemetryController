@@ -1,4 +1,4 @@
-using RgbTelemetryController.App.Configuration;
+﻿using RgbTelemetryController.App.Configuration;
 using RgbTelemetryController.App.Lighting;
 using RgbTelemetryController.Core.Abstractions;
 using RgbTelemetryController.Core.Configuration;
@@ -53,7 +53,6 @@ public sealed class ControllerLoop
     private string? _activeConflict;
     private bool _identificationActive;
     private CancellationTokenSource? _activeIdentificationCancellation;
-    private bool _auraMismatchNotified;
 
     public ControllerLoop(
         ConflictDetector conflictDetector,
@@ -157,11 +156,6 @@ public sealed class ControllerLoop
                 {
                     await _lightingBackend.IdentifyAsync(linkedCancellation.Token);
                 }
-                catch (AuraDeviceMismatchException exception)
-                {
-                    await HandleAuraDeviceMismatchAsync(exception).ConfigureAwait(false);
-                    return false;
-                }
                 catch
                 {
                     await RestoreAfterIdentificationAsync().ConfigureAwait(false);
@@ -212,7 +206,6 @@ public sealed class ControllerLoop
                             var updated = _config with { Channels = mapping };
                             await PersistConfigAsync(updated, cancellationToken).ConfigureAwait(false);
                             SetConfig(updated);
-                            _auraMismatchNotified = false;
                             identificationSucceeded = true;
                         }
                     }
@@ -366,10 +359,6 @@ public sealed class ControllerLoop
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
-        }
-        catch (AuraDeviceMismatchException exception)
-        {
-            await HandleAuraDeviceMismatchAsync(exception).ConfigureAwait(false);
         }
         catch (Exception exception)
         {
@@ -533,38 +522,6 @@ public sealed class ControllerLoop
         }
     }
 
-    private async ValueTask HandleAuraDeviceMismatchAsync(AuraDeviceMismatchException exception)
-    {
-        if (_lightingAcquired)
-        {
-            await ReleaseLightingAsync(CancellationToken.None).ConfigureAwait(false);
-        }
-
-        var invalidated = _config with { Channels = null };
-        SetConfig(invalidated);
-        try
-        {
-            await PersistConfigAsync(invalidated, CancellationToken.None).ConfigureAwait(false);
-        }
-        catch (Exception saveException)
-        {
-            LogError("mapping-invalidation-save", saveException);
-        }
-
-        if (_auraMismatchNotified)
-        {
-            return;
-        }
-
-        _auraMismatchNotified = true;
-        LogError("aura-device-mismatch", exception);
-        NotifyBestEffort(
-            "aura-device-mismatch",
-            $"Aura device mapping is invalid. Allowed devices: {FormatDeviceNames(exception.AllowedDeviceNames)}. "
-            + $"Current devices: {FormatDeviceNames(exception.CurrentDeviceNames)}. "
-            + "Run Identify ARGB channels after checking the Aura devices.");
-    }
-
     private Task PersistConfigAsync(ControllerConfig config, CancellationToken cancellationToken) =>
         _configStore.SaveAsync(config, cancellationToken);
 
@@ -631,9 +588,6 @@ public sealed class ControllerLoop
 
     private static string ConflictNotificationKey(string processName) =>
         $"conflict:{Path.GetFileNameWithoutExtension(processName).ToLowerInvariant()}";
-
-    private static string FormatDeviceNames(IReadOnlyList<string> deviceNames) =>
-        deviceNames.Count == 0 ? "<none>" : string.Join(", ", deviceNames);
 
     private void NotifyBestEffort(string key, string message)
     {

@@ -1,4 +1,4 @@
-using RgbTelemetryController.App.Runtime;
+﻿using RgbTelemetryController.App.Runtime;
 
 namespace RgbTelemetryController.App.Tests.Runtime;
 
@@ -23,6 +23,7 @@ public sealed class ConflictDetectorTests
     [InlineData("AuraCreator.exe")]
     [InlineData("AuraWallpaperService.exe")]
     [InlineData("ArmouryCrate.Service.exe")]
+    [InlineData("LightingService.exe")]
     public void Conflict_matching_uses_executable_base_names_case_insensitively(string name)
     {
         var detector = new ConflictDetector(new FakeProcessSnapshotSource(name));
@@ -32,7 +33,6 @@ public sealed class ConflictDetectorTests
 
     [Theory]
     [InlineData("RgbTelemetryController")]
-    [InlineData("LightingService")]
     [InlineData("NotiCUE")]
     [InlineData("Aurora")]
     [InlineData("MyAuraHelper")]

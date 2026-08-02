@@ -1,4 +1,4 @@
-using RgbTelemetryController.App.Configuration;
+﻿using RgbTelemetryController.App.Configuration;
 using RgbTelemetryController.App.Lighting;
 using RgbTelemetryController.App.Runtime;
 using RgbTelemetryController.App.Tray;
@@ -90,59 +90,6 @@ public sealed class TrayCommandTests
         Assert.Equal(OperatingMode.AllOff, fixture.Store.Current.LastMode);
         Assert.True(fixture.IsChecked(OperatingMode.AllOff));
         Assert.Equal(1, fixture.Store.MaximumConcurrentSaves);
-    }
-
-    [Fact]
-    public async Task Stale_mode_save_cannot_resurrect_mapping_invalidated_by_a_concurrent_mismatch()
-    {
-        var fixture = TrayFixture.Create();
-        fixture.Lighting.NextApplyMismatch = new AuraDeviceMismatchException(
-            ["AddressableStrip 3"],
-            ["AddressableStrip 1", "AddressableStrip 2", "AddressableStrip 3"],
-            ["AddressableStrip 1", "AddressableStrip 2", "AddressableStrip Renamed"]);
-        fixture.Store.BlockNextSave();
-
-        var modeSave = fixture.Commands.SelectModeAsync(
-            OperatingMode.InteriorOnly,
-            CancellationToken.None);
-        try
-        {
-            await fixture.Store.SaveStarted.WaitAsync(TestTimeout);
-
-            var mismatchInvalidation = fixture.Controller
-                .RunIterationAsync(fixture.Now, CancellationToken.None)
-                .AsTask();
-
-            Assert.False(mismatchInvalidation.IsCompleted);
-
-            fixture.Store.ReleaseSave();
-            await Task.WhenAll(modeSave, mismatchInvalidation).WaitAsync(TestTimeout);
-
-            Assert.Null(fixture.Controller.GetConfigSnapshot().Channels);
-            Assert.Null(fixture.Store.Current.Channels);
-            Assert.False(fixture.Lighting.IsAcquired);
-            var restartConfig = await fixture.Store.LoadOrCreateAsync(CancellationToken.None)
-                .WaitAsync(TestTimeout);
-            Assert.Null(restartConfig.Channels);
-
-            await fixture.Controller.RunIterationAsync(
-                fixture.Now.AddSeconds(1),
-                CancellationToken.None).AsTask().WaitAsync(TestTimeout);
-            Assert.Equal(1, fixture.Lighting.AcquireCount);
-            Assert.Equal(1, fixture.Lighting.ApplyAttempts);
-            Assert.False(fixture.Controller.GetStateSnapshot().IsLightingAcquired);
-        }
-        finally
-        {
-            fixture.Store.ReleaseSave();
-            try
-            {
-                await modeSave.WaitAsync(TestTimeout);
-            }
-            catch
-            {
-            }
-        }
     }
 
     [Fact]
@@ -494,7 +441,6 @@ public sealed class TrayCommandTests
         public int ReleaseCount { get; private set; }
         public int BlackoutCount { get; private set; }
         public int ApplyAttempts { get; private set; }
-        public AuraDeviceMismatchException? NextApplyMismatch { get; set; }
         public bool IsAcquired { get; private set; }
         public List<string> Events { get; } = [];
         public List<AppliedLighting> Applied { get; } = [];
@@ -516,12 +462,6 @@ public sealed class TrayCommandTests
         {
             Assert.True(IsAcquired);
             ApplyAttempts++;
-            if (NextApplyMismatch is { } mismatch)
-            {
-                NextApplyMismatch = null;
-                throw mismatch;
-            }
-
             Events.Add("apply");
             Applied.Add(new(frame, mapping));
             return ValueTask.CompletedTask;
