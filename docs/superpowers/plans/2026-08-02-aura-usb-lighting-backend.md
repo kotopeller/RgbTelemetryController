@@ -495,3 +495,35 @@ Unchanged from the superseded plan's Task 11. Delete `AuraLightingBackend.cs`, `
 - Names used consistently: `IAuraUsbTransport`, `HidAuraUsbTransport`, `HidDeviceEnumerator`, `AuraReports`, `AuraController`, `DirectLightingBackend`, `FakeAuraUsbTransport`.
 - Two steps end in observation rather than an assertion — Task 2 Step 4 and Task 4 Step 4 — and both name the expected result and the next move if it does not appear.
 - The direct-write and commit layouts in Task 2 are the least certain part of this plan. They are asserted in tests so a later correction is a one-line change with failing tests to guide it, and Task 2 Step 4 confirms them against the device before Task 3 builds on them.
+
+---
+
+## Status, 2026-08-02: parked at Task 2
+
+Tasks 1 and 2 are done and committed. The wall is the controller's mode, not the code.
+
+Measured on the board, unelevated, with no ASUS service running:
+
+- The HID interface enumerates and opens: exactly one path for `VID_0B05` `PID_19AF`.
+- Identity works: firmware `ULA3-AR32-0309`, and a configuration table whose six-byte
+  descriptor `01 00 00 78 3C 00` repeats three times — three addressable headers, 120 LEDs
+  of capacity each, read from the device rather than assumed.
+- Control does not. Every report is accepted and ignored; the headers keep running the
+  controller's own rainbow. Both the guessed layout and the documented `0x35`/`0x36` pair
+  behave the same way, and `0xEC 0x52 0x53 0x00 0x01` neither re-enumerates the device nor
+  changes the firmware string.
+
+Cause: the board's headers are in ARGB Gen2 mode and this protocol drives Gen1. OpenRGB
+supports this controller for Gen1 only; its users switch the headers to Gen1 in Armoury
+Crate first, and issue 4222 exists precisely because doing that switch programmatically
+does not work.
+
+Two ways to resume:
+
+1. Flip the headers to Gen1 once in Armoury Crate, then Tasks 3 and 4 proceed as written.
+   The vendor stack is not needed afterwards — nothing in this design depends on it.
+2. Implement Gen2 from the packet captures attached to OpenRGB issue 3929, which include
+   the mode switch, the Gen2 header scan and a set-colour exchange. That is a reverse
+   engineering project of its own, not a continuation of Task 3.
+
+Tasks 5 to 7 (NVAPI, GPU zone, Aura SDK removal) are untouched by this and remain valid.
