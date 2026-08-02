@@ -27,11 +27,31 @@ public sealed class AuraController
 
     public byte[] ReadConfigTable() => Request(AuraReports.ConfigTableRequest());
 
-    public void EnableDirectMode() => _transport.WriteReport(AuraReports.DirectModeRequest());
+    /// <summary>
+    /// Takes the strips away from the firmware effect engine. The sequence is the vendor's:
+    /// unlock each header, stop the engine, then select direct mode once per header. Selecting
+    /// direct mode again later blanks whatever is already on the strips, so this runs once.
+    /// </summary>
+    public void EnableDirectMode()
+    {
+        for (var header = 0; header < AuraReports.HeaderCount; header++)
+        {
+            _transport.WriteReport(AuraReports.ModeRequest(AuraReports.ConfigMode));
+            _transport.WriteReport(AuraReports.HeaderConfigRequest(header));
+        }
+
+        _transport.WriteReport(AuraReports.EffectEngineRequest(running: true));
+        _transport.WriteReport(AuraReports.EffectEngineRequest(running: false));
+
+        for (var header = 0; header < AuraReports.HeaderCount; header++)
+        {
+            _transport.WriteReport(AuraReports.ModeRequest(AuraReports.DirectMode));
+        }
+    }
 
     /// <summary>
-    /// Writes the whole LED stream: one start-of-update, then as many colour reports as
-    /// the stream needs. The controller addresses its zones as one flat sequence.
+    /// Writes one channel as a run of colour reports, twenty LEDs at a time. The controller
+    /// latches the channel when it sees the last-chunk flag, so no separate apply is needed.
     /// </summary>
     public void WriteChannel(byte channel, IReadOnlyList<RgbColor> colors)
     {
@@ -47,7 +67,8 @@ public sealed class AuraController
                 slice[index] = colors[written + index];
             }
 
-            _transport.WriteReport(AuraReports.DirectWrite(channel, (byte)written, slice));
+            var last = written + count >= colors.Count;
+            _transport.WriteReport(AuraReports.DirectWrite(channel, (byte)written, slice, last));
             written += count;
         }
     }

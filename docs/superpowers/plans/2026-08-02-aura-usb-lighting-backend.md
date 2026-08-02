@@ -552,3 +552,70 @@ The one remaining evidence-based route is the packet captures attached to OpenRG
 which record exactly these transfers for this controller: AuraGen2SetDevicesToRed.pcapng and
 its siblings. Reading them gives the request layout directly. That is a bounded reverse
 engineering task, but it is a separate piece of work from this plan's remaining tasks.
+
+## Protocol confirmed on this board — 2026-08-02, evening
+
+Status: **solved**. The parked entry above is superseded. The control path is not the WinUSB
+interface at all: it is HID SET_REPORT on interface 2 (`MI_02`), report id `0xEC`, 65 bytes.
+The sequence below was captured from Armoury Crate on this very machine (USBPcap, ~51k
+packets, 22973 of them `0xEC` reports) and then replayed successfully against the hardware.
+
+### Capture procedure, for repeating it
+
+USBPcap's driver only exposes `\.\USBPcapN` after a reboot following installation. The
+controller hangs off root hub `USB\ROOT_HUB30\4&2fd48294&0&0`, which is `USBPcap1`.
+
+```
+USBPcapCMD.exe -d \.\USBPcap1 -o capture.pcap -A
+```
+
+The file is classic libpcap, not pcapng: 24-byte global header, then per packet a 16-byte
+record header followed by the USBPcap pseudo-header (`headerLen` at 0, `transfer` at 22,
+`dataLength` at 23) and, for control transfers, the 8-byte setup packet before the payload.
+
+### Command vocabulary
+
+| Report | Meaning |
+|---|---|
+| `EC 82` → `EC 02` | firmware string; this board answers `ULA3-AR32-0309` |
+| `EC B0` → `EC 30` | config table; three headers, `0x78` = 120 LEDs each |
+| `EC 35 01 00 00 <mode>` | select mode. `0x05` while configuring, `0xFF` = direct |
+| `EC 36 00 <mask> 00 …` | unlock a header. mask `0x10`/`0x20`/`0x40`, marker `0x71` at byte 17/20/23 |
+| `EC 38 01 01` / `EC 38 00 01` | start / stop the firmware effect engine |
+| `EC 40 <channel> <offset> <count>` + RGB triples | colours, at most 20 per report |
+| `EC 3F 55` | persist to flash; only needed to survive a power cycle |
+
+Hand-over sequence, once: for each of the three headers `EC 35 …05` then `EC 36 …`; then
+`EC 38 01 01`, `EC 38 00 01`; then `EC 35 …FF` once per header. After that, stream `EC 40`
+reports only.
+
+### Two traps that cost a whole evening
+
+- **`EC 35 …FF` is a hand-over, not a frame header.** The vendor sends it once per header at
+  hand-over. Repeating it before every channel's colours blanks the channels already written,
+  so only the last channel written stays lit.
+- **Bit `0x80` on the channel byte marks the last chunk** of that channel. The controller
+  latches the channel on it. Without it a channel never displays; with it, no `EC 3F 55` is
+  needed per frame.
+- Rate matters. Armoury Crate streams ~255 reports/s. Pushing ~1700/s makes the strips
+  flicker visibly — the controller cannot keep up. One frame per telemetry tick is plenty,
+  and a written frame holds indefinitely once the effect engine is stopped.
+
+### Channel map for this build
+
+| Channel | Zone |
+|---|---|
+| 0 | rear fan strip |
+| 1 | water block |
+| 2 | front fans |
+| `0x84` (channel 4, single chunk) | onboard ROG logo on the chipset, 4 LEDs |
+
+The graphics card is **not** on this controller — its logo keeps whatever Armoury Crate last
+set. It stays an NVAPI job, as the design already assumed.
+
+### Coexistence with the vendor stack
+
+`LightingService` streams its own frames continuously and fights ours; it also restarts
+itself, and stopping it needs elevation. Verification runs therefore stop it under elevation
+and restore `Automatic` afterwards. How the shipped application should handle this — stop the
+service, or leave it and accept the contention — is still open.

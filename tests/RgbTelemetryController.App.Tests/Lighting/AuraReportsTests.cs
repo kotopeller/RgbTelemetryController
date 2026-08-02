@@ -12,7 +12,9 @@ public sealed class AuraReportsTests
         [
             AuraReports.FirmwareRequest(),
             AuraReports.ConfigTableRequest(),
-            AuraReports.DirectModeRequest(),
+            AuraReports.ModeRequest(AuraReports.DirectMode),
+            AuraReports.HeaderConfigRequest(0),
+            AuraReports.EffectEngineRequest(running: false),
             AuraReports.Apply(),
             AuraReports.DirectWrite(1, 0, [RgbColor.Red])
         ];
@@ -32,9 +34,36 @@ public sealed class AuraReportsTests
     }
 
     [Fact]
-    public void Direct_mode_request_carries_its_documented_payload()
+    public void Mode_request_carries_the_captured_payload()
     {
-        Assert.Equal<byte[]>([0xEC, 0x52, 0x53, 0x00, 0x01], AuraReports.DirectModeRequest()[..5]);
+        Assert.Equal<byte[]>([0xEC, 0x35, 0x01, 0x00, 0x00, 0xFF], AuraReports.ModeRequest(AuraReports.DirectMode)[..6]);
+    }
+
+    [Theory]
+    [InlineData(0, 0x10, 17)]
+    [InlineData(1, 0x20, 20)]
+    [InlineData(2, 0x40, 23)]
+    public void Header_config_steps_its_mask_and_marker_with_the_header(int header, byte mask, int marker)
+    {
+        var report = AuraReports.HeaderConfigRequest(header);
+
+        Assert.Equal<byte[]>([0xEC, 0x36, 0x00, mask], report[..4]);
+        Assert.Equal(0x71, report[marker]);
+        Assert.Single(report[4..], value => value != 0);
+    }
+
+    [Fact]
+    public void Effect_engine_is_stopped_and_started_by_the_same_command()
+    {
+        Assert.Equal<byte[]>([0xEC, 0x38, 0x01, 0x01], AuraReports.EffectEngineRequest(running: true)[..4]);
+        Assert.Equal<byte[]>([0xEC, 0x38, 0x00, 0x01], AuraReports.EffectEngineRequest(running: false)[..4]);
+    }
+
+    [Fact]
+    public void The_last_colour_report_of_a_channel_is_flagged()
+    {
+        Assert.Equal(0x02, AuraReports.DirectWrite(2, 0, [RgbColor.Red])[2]);
+        Assert.Equal(0x82, AuraReports.DirectWrite(2, 0, [RgbColor.Red], last: true)[2]);
     }
 
     [Fact]

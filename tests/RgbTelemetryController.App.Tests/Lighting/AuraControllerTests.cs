@@ -22,13 +22,18 @@ public sealed class AuraControllerTests
     }
 
     [Fact]
-    public void Direct_mode_is_requested_with_its_documented_payload()
+    public void Direct_mode_unlocks_every_header_then_stops_the_effect_engine()
     {
         var transport = new FakeAuraUsbTransport();
 
         new AuraController(transport).EnableDirectMode();
 
-        Assert.Equal<byte[]>([0xEC, 0x52, 0x53, 0x00, 0x01], Assert.Single(transport.Written)[..5]);
+        var commands = transport.Written.Select(report => report[1]).ToArray();
+        Assert.Equal<byte[]>(
+            [0x35, 0x36, 0x35, 0x36, 0x35, 0x36, 0x38, 0x38, 0x35, 0x35, 0x35],
+            commands);
+        Assert.Equal(0x00, transport.Written[7][2]);
+        Assert.All(transport.Written[8..], report => Assert.Equal(AuraReports.DirectMode, report[5]));
     }
 
     [Fact]
@@ -40,7 +45,7 @@ public sealed class AuraControllerTests
 
         var report = Assert.Single(transport.Written);
         Assert.Equal(0x40, report[1]);
-        Assert.Equal(1, report[2]);
+        Assert.Equal(1 | AuraReports.LastChunkFlag, report[2]);
         Assert.Equal<byte[]>([0, 255, 0], report[5..8]);
     }
 
@@ -56,7 +61,9 @@ public sealed class AuraControllerTests
         var blocks = transport.Written.Where(report => report[1] == 0x40).ToArray();
         Assert.Equal(2, blocks.Length);
         Assert.Equal(0, blocks[0][3]);
+        Assert.Equal(2, blocks[0][2]);
         Assert.Equal(AuraReports.MaximumColorsPerReport, blocks[1][3]);
+        Assert.Equal(2 | AuraReports.LastChunkFlag, blocks[1][2]);
     }
 }
 
