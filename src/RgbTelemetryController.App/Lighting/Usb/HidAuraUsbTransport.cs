@@ -40,6 +40,16 @@ public sealed class HidAuraUsbTransport : IAuraUsbTransport
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         var buffer = CopyToReportBuffer(report);
+
+        // The interrupt endpoint first: this firmware acknowledges SET_REPORT control
+        // transfers and then ignores them, so a successful HidD_SetOutputReport proves
+        // nothing. WriteFile is what the vendor stack uses.
+        if (NativeMethods.WriteFile(_device, buffer, (uint)buffer.Length, out var written, nint.Zero)
+            && written == buffer.Length)
+        {
+            return;
+        }
+
         if (!NativeMethods.HidD_SetOutputReport(_device, buffer, (uint)buffer.Length))
         {
             throw new InvalidOperationException("The AURA LED Controller rejected an output report.");
