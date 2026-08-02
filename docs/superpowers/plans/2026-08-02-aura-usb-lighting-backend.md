@@ -642,3 +642,24 @@ on a controller reachable over the GPU's I2C bus, which is how OpenRGB drives AS
 still NVAPI, but `NvAPI_I2CRead`/`NvAPI_I2CWrite` rather than the illumination calls. That is a
 separate reverse-engineering task and it writes to a bus shared with other devices on the card,
 so it needs its own decision before anyone starts.
+
+### The GPU's i2c bus does not carry its lighting either
+
+Read-only follow-up, no writes were issued.
+
+- `NvAPI_I2CRead` (0x2FDE12C5) answers `NVAPI_NOT_SUPPORTED` (-104) for every struct version and
+  every port: the driver retired the plain entry point.
+- `NvAPI_I2CReadEx` (0x4D7B0709) is live. Sweeping the version field the same way gives the real
+  sizes of `NV_I2C_INFO`: **v1 = 48, v2 = 56, v3 = 64 bytes** on x64 (the trailing padding is what
+  the obvious hand-count of the fields misses).
+- Scanning ports 0–15, both DDC and non-DDC, at the addresses ASUS uses for GPU lighting
+  (0x29–0x2D, 0x60, 0x67): only **0x67 on port 1** acknowledges. Its register window reads
+  `FF FF FF FF -- FF 94 FF 94 FF FF FF -- -- -- -- -- 0F` — a real device, but not a lighting
+  controller. Address 0x67 on a graphics card is normally the voltage controller, so **nothing
+  should ever be written there**.
+- 0x29, the ASUS Aura GPU address, does not answer on any port.
+
+So the card's lighting is reachable neither through NVIDIA's illumination API nor over its i2c
+bus. Armoury Crate must reach it by some other path. Until that is understood, the GPU zone stays
+unimplemented: `LightingFrame.Gpu` is computed and then dropped by `DirectLightingBackend`, and
+the card keeps whatever colour was last set in Armoury Crate.
