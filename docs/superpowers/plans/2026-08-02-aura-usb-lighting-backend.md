@@ -527,3 +527,28 @@ Two ways to resume:
    engineering project of its own, not a continuation of Task 3.
 
 Tasks 5 to 7 (NVAPI, GPU zone, Aura SDK removal) are untouched by this and remain valid.
+
+### Update, 2026-08-02 afternoon: Gen1 was not the blocker
+
+The headers were switched to ARGB Gen1 in Armoury Crate, and the behaviour did not change:
+every report is still accepted and ignored. What the extra measurements settled:
+
+- Not a mode problem. All three headers report Gen1, 120 LEDs each, 360 of 500 budget.
+- Not contention. With LightingService stopped and every Armoury Crate process killed, the
+  writes are still ignored.
+- Not the report type. The HID interface reports usage page 0x00A1, usage 0xFF72, input and
+  output reports of 65 bytes and no feature reports; both HidD_SetOutputReport and WriteFile
+  on the interrupt endpoint return success with 65 bytes transferred.
+- The real channel is elsewhere: the composite device's MI_00 interface, named `AURA LED
+  Controller` and bound to WinUSB with interface GUID {6987B675-8CBC-4BD3-A557-C627CEA223DC},
+  initialises but exposes **zero endpoints** (interface class 0xFF). A vendor interface with
+  no data endpoints communicates exclusively through control transfers on endpoint 0.
+
+So the control path is a vendor control transfer whose bRequest, wValue and wIndex are not
+documented anywhere we have found. Guessing them by sweeping request codes against a device
+that drives LED power is not acceptable.
+
+The one remaining evidence-based route is the packet captures attached to OpenRGB issue 3929,
+which record exactly these transfers for this controller: AuraGen2SetDevicesToRed.pcapng and
+its siblings. Reading them gives the request layout directly. That is a bounded reverse
+engineering task, but it is a separate piece of work from this plan's remaining tasks.
