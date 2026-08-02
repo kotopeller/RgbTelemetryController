@@ -619,3 +619,26 @@ set. It stays an NVAPI job, as the design already assumed.
 itself, and stopping it needs elevation. Verification runs therefore stop it under elevation
 and restore `Automatic` afterwards. How the shipped application should handle this — stop the
 service, or leave it and accept the contention — is still open.
+
+## GPU zone: the NVIDIA Illumination API is a dead end here — 2026-08-02, evening
+
+The card is an ASUS RTX 4070 Ti SUPER (`PCI\VEN_10DE&DEV_2689&SUBSYS_89B01043`). `nvapi64.dll`
+exports every illumination entry point we need (`NvAPI_GPU_ClientIllumZonesGetInfo` 0x7FA2173A,
+`…GetControl` 0x3DBF5764, `…SetControl` 0x197D065E, `…DevicesGetInfo` 0xD4C4A1F6), so the
+functions resolve. They just have nothing to drive:
+
+- `ZonesGetControl` accepts version 1 at struct size 6476 and returns `NVAPI_OK` with
+  **`numIllumZones` = 0**. The card reports no illumination zones.
+- `ZonesGetInfo` and `DevicesGetInfo` fault the process at every struct size tried, so our
+  layout for those two is wrong — but with zero zones reported, a correct layout would
+  enumerate nothing anyway.
+
+Struct versions were found by sweeping: `MAKE_NVAPI_VERSION` packs `sizeof` into the low 16
+bits, so any size the driver does not recognise comes back as `NVAPI_INCOMPATIBLE_STRUCT_VERSION`
+(-9), and the one size that returns anything else is the real one.
+
+ASUS does not wire its Ada-generation cards into NVIDIA's illumination API. Their lighting sits
+on a controller reachable over the GPU's I2C bus, which is how OpenRGB drives ASUS Aura GPUs —
+still NVAPI, but `NvAPI_I2CRead`/`NvAPI_I2CWrite` rather than the illumination calls. That is a
+separate reverse-engineering task and it writes to a bus shared with other devices on the card,
+so it needs its own decision before anyone starts.
