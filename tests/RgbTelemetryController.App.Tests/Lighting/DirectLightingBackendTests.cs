@@ -1,5 +1,5 @@
 using RgbTelemetryController.App.Lighting;
-using RgbTelemetryController.App.Lighting.Ene;
+using RgbTelemetryController.App.Lighting.Aura;
 using RgbTelemetryController.Core.Color;
 using RgbTelemetryController.Core.Configuration;
 using RgbTelemetryController.Core.Lighting;
@@ -12,142 +12,129 @@ public sealed class DirectLightingBackendTests
         new(ArgbChannel.Strip3, ArgbChannel.Strip2, ArgbChannel.Strip1);
 
     [Fact]
-    public async Task Acquire_without_a_controller_fails_with_a_named_reason()
+    public async Task Acquire_hands_the_strips_over_before_any_colour_is_written()
     {
-        var bus = new FakeSmbusTransport();
-        await using var backend = new DirectLightingBackend(() => bus);
+        var transport = new FakeAuraUsbTransport();
+        await using var backend = new DirectLightingBackend(() => transport);
 
-        var failure = await Assert.ThrowsAsync<InvalidOperationException>(
-            async () => await backend.AcquireAsync(CancellationToken.None));
+        await backend.AcquireAsync(CancellationToken.None);
 
-        Assert.Contains("ENE", failure.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(transport.Written, report => report[1] == 0x40);
+        Assert.Contains(transport.Written, report => report[1] == 0x38 && report[2] == 0x00);
+        Assert.Contains(transport.Written, report => report[1] == 0x35 && report[5] == AuraReports.DirectMode);
     }
 
     [Fact]
-    public async Task Mainboard_colour_is_written_and_committed()
+    public async Task Acquiring_twice_does_not_repeat_the_hand_over()
     {
-        var bus = CreateBusWithController();
-        await using var backend = new DirectLightingBackend(() => bus);
+        var transport = new FakeAuraUsbTransport();
+        await using var backend = new DirectLightingBackend(() => transport);
         await backend.AcquireAsync(CancellationToken.None);
-        bus.Writes.Clear();
+        var afterFirst = transport.Written.Count;
 
-        var frame = new LightingFrame(
-            RgbColor.Black, RgbColor.Black, RgbColor.Black, RgbColor.Black, new RgbColor(9, 8, 7));
-        await backend.ApplyAsync(frame, Mapping, CancellationToken.None);
+        await backend.AcquireAsync(CancellationToken.None);
 
-        var data = bus.Writes.Where(write => write.Register == 0x03).Select(write => write.Value).ToArray();
-        Assert.Contains<byte>(9, data);
-        Assert.Contains<byte>(8, data);
-        Assert.Contains<byte>(7, data);
+        // Re-selecting direct mode blanks whatever is already lit, so it must happen once.
+        Assert.Equal(afterFirst, transport.Written.Count);
     }
 
     [Fact]
     public async Task Disposing_releases_the_transport()
     {
-        var bus = CreateBusWithController();
-        var backend = new DirectLightingBackend(() => bus);
+        var transport = new FakeAuraUsbTransport();
+        var backend = new DirectLightingBackend(() => transport);
         await backend.AcquireAsync(CancellationToken.None);
 
         await backend.DisposeAsync();
 
-        Assert.True(bus.Disposed);
+        Assert.True(transport.Disposed);
     }
 
     [Fact]
-    public async Task Front_colour_goes_to_the_mapped_header()
+    public async Task Each_zone_colour_goes_to_the_channel_it_is_mapped_to()
     {
-        var bus = CreateBusWithController();
-        await using var backend = new DirectLightingBackend(() => bus);
+        var transport = new FakeAuraUsbTransport();
+        await using var backend = new DirectLightingBackend(() => transport);
         await backend.AcquireAsync(CancellationToken.None);
-        bus.Writes.Clear();
+        transport.Written.Clear();
 
         var frame = new LightingFrame(
-            new RgbColor(11, 12, 13), RgbColor.Black, RgbColor.Black, RgbColor.Black, RgbColor.Black);
+            new RgbColor(11, 12, 13),
+            new RgbColor(21, 22, 23),
+            new RgbColor(31, 32, 33),
+            RgbColor.Black,
+            new RgbColor(9, 8, 7));
         await backend.ApplyAsync(frame, Mapping, CancellationToken.None);
 
-        var registers = ReconstructRegisters(bus.Writes);
+        var colors = ChannelColors(transport);
 
-        // Mapping.Front is Strip3, so the front colour must land at exactly the third header block.
-        var frontBase = HeaderBase(ArgbChannel.Strip3);
-        Assert.Equal(11, registers[frontBase]);
-        Assert.Equal(12, registers[(ushort)(frontBase + 1)]);
-        Assert.Equal(13, registers[(ushort)(frontBase + 2)]);
+        // Mapping is Front=Strip3, WaterBlock=Strip2, Internal=Strip1, and the controller
+        // numbers its channels from zero, so a swapped zone would be caught here.
+        Assert.Equal(new RgbColor(11, 12, 13), colors[2]);
+        Assert.Equal(new RgbColor(21, 22, 23), colors[1]);
+        Assert.Equal(new RgbColor(31, 32, 33), colors[0]);
+        Assert.Equal(new RgbColor(9, 8, 7), colors[4]);
+    }
 
-        // The other two headers (WaterBlock=Strip2, Internal=Strip1) stayed black, so a swap
-        // that put the front colour on either of them would be caught here.
-        Assert.Equal(0, registers[HeaderBase(ArgbChannel.Strip1)]);
-        Assert.Equal(0, registers[HeaderBase(ArgbChannel.Strip2)]);
+    [Fact]
+    public async Task A_header_is_written_over_its_whole_length_and_latched_once()
+    {
+        var transport = new FakeAuraUsbTransport();
+        await using var backend = new DirectLightingBackend(() => transport);
+        await backend.AcquireAsync(CancellationToken.None);
+        transport.Written.Clear();
 
-        // Guards against overlapping header blocks: three distinct bases, 360 registers apart.
-        ushort[] bases = [HeaderBase(ArgbChannel.Strip1), HeaderBase(ArgbChannel.Strip2), HeaderBase(ArgbChannel.Strip3)];
-        Assert.Equal(bases.Length, bases.Distinct().Count());
-        Assert.Equal(360, bases[1] - bases[0]);
-        Assert.Equal(360, bases[2] - bases[1]);
+        await backend.ApplyAsync(
+            new LightingFrame(RgbColor.Red, RgbColor.Red, RgbColor.Red, RgbColor.Red, RgbColor.Red),
+            Mapping,
+            CancellationToken.None);
+
+        var header = transport.Written
+            .Where(report => report[1] == 0x40 && (report[2] & ~AuraReports.LastChunkFlag) == 2)
+            .ToArray();
+
+        Assert.Equal(6, header.Length);
+        Assert.Equal([0, 20, 40, 60, 80, 100], header.Select(report => (int)report[3]));
+        Assert.Single(header, report => (report[2] & AuraReports.LastChunkFlag) != 0);
+        Assert.Equal(AuraReports.LastChunkFlag | 2, header[^1][2]);
     }
 
     [Fact]
     public async Task Identify_paints_the_headers_red_green_blue()
     {
-        var bus = CreateBusWithController();
-        await using var backend = new DirectLightingBackend(() => bus);
+        var transport = new FakeAuraUsbTransport();
+        await using var backend = new DirectLightingBackend(() => transport);
         await backend.AcquireAsync(CancellationToken.None);
-        bus.Writes.Clear();
+        transport.Written.Clear();
 
         await backend.IdentifyAsync(CancellationToken.None);
 
-        var registers = ReconstructRegisters(bus.Writes);
-
-        var strip1 = HeaderBase(ArgbChannel.Strip1);
-        Assert.Equal(255, registers[strip1]);
-        Assert.Equal(0, registers[(ushort)(strip1 + 1)]);
-        Assert.Equal(0, registers[(ushort)(strip1 + 2)]);
-
-        var strip2 = HeaderBase(ArgbChannel.Strip2);
-        Assert.Equal(0, registers[strip2]);
-        Assert.Equal(255, registers[(ushort)(strip2 + 1)]);
-        Assert.Equal(0, registers[(ushort)(strip2 + 2)]);
-
-        var strip3 = HeaderBase(ArgbChannel.Strip3);
-        Assert.Equal(0, registers[strip3]);
-        Assert.Equal(0, registers[(ushort)(strip3 + 1)]);
-        Assert.Equal(255, registers[(ushort)(strip3 + 2)]);
+        var colors = ChannelColors(transport);
+        Assert.Equal(RgbColor.Red, colors[0]);
+        Assert.Equal(RgbColor.Green, colors[1]);
+        Assert.Equal(RgbColor.Blue, colors[2]);
     }
 
-    // Reconstructs the 16-bit register address each data write (port 0x03) targeted, from the
-    // interleaved register-select writes (port 0x00 = high byte, port 0x01 = low byte) that
-    // precede every data byte. Later writes to the same register overwrite earlier ones.
-    private static Dictionary<ushort, byte> ReconstructRegisters(IEnumerable<(byte Address, byte Register, byte Value)> writes)
+    [Fact]
+    public async Task Blackout_clears_every_channel_including_the_mainboard()
     {
-        var registers = new Dictionary<ushort, byte>();
-        byte high = 0;
-        byte low = 0;
-        foreach (var write in writes)
-        {
-            switch (write.Register)
-            {
-                case 0x00:
-                    high = write.Value;
-                    break;
-                case 0x01:
-                    low = write.Value;
-                    break;
-                case 0x03:
-                    registers[(ushort)((high << 8) | low)] = write.Value;
-                    break;
-            }
-        }
+        var transport = new FakeAuraUsbTransport();
+        await using var backend = new DirectLightingBackend(() => transport);
+        await backend.AcquireAsync(CancellationToken.None);
+        transport.Written.Clear();
 
-        return registers;
+        await backend.BlackoutAsync(CancellationToken.None);
+
+        var colors = ChannelColors(transport);
+        Assert.Equal([0, 1, 2, 4], colors.Keys.Order());
+        Assert.All(colors.Values, color => Assert.Equal(RgbColor.Black, color));
     }
-
-    private static ushort HeaderBase(ArgbChannel channel) =>
-        (ushort)(EneRegisters.Colors + ((int)channel * 120 * 3));
 
     [Fact]
     public async Task Enumerate_reports_the_mainboard_and_three_headers()
     {
-        var bus = CreateBusWithController();
-        await using var backend = new DirectLightingBackend(() => bus);
+        var transport = new FakeAuraUsbTransport();
+        await using var backend = new DirectLightingBackend(() => transport);
         await backend.AcquireAsync(CancellationToken.None);
 
         var devices = await backend.EnumerateAsync(CancellationToken.None);
@@ -155,13 +142,17 @@ public sealed class DirectLightingBackendTests
         Assert.Equal(["Mainboard", "Header 1", "Header 2", "Header 3"], devices.Select(device => device.Name));
     }
 
-    // The fake answers the data port according to the register most recently selected on
-    // that address, so the signature is seeded one character per register (see EneDiscoveryTests).
-    private static FakeSmbusTransport CreateBusWithController()
+    /// <summary>The first colour written to each channel, keyed by the channel number.</summary>
+    private static Dictionary<int, RgbColor> ChannelColors(FakeAuraUsbTransport transport)
     {
-        var bus = new FakeSmbusTransport();
-        bus.Registers[(0x4E, EneRegisters.DeviceName)] = (byte)'A';
-        bus.Registers[(0x4E, (ushort)(EneRegisters.DeviceName + 1))] = (byte)'U';
-        return bus;
+        var colors = new Dictionary<int, RgbColor>();
+        foreach (var report in transport.Written.Where(report => report[1] == 0x40))
+        {
+            var channel = report[2] & ~AuraReports.LastChunkFlag;
+            var offset = AuraReports.ColorOffset;
+            _ = colors.TryAdd(channel, new RgbColor(report[offset], report[offset + 1], report[offset + 2]));
+        }
+
+        return colors;
     }
 }

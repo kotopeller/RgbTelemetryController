@@ -1,5 +1,5 @@
-using RgbTelemetryController.App.Lighting.Ene;
-using RgbTelemetryController.App.Lighting.Smbus;
+using RgbTelemetryController.App.Lighting.Aura;
+using RgbTelemetryController.App.Lighting.Usb;
 using RgbTelemetryController.Core.Abstractions;
 using RgbTelemetryController.Core.Color;
 using RgbTelemetryController.Core.Configuration;
@@ -7,16 +7,21 @@ using RgbTelemetryController.Core.Lighting;
 
 namespace RgbTelemetryController.App.Lighting;
 
+/// <summary>
+/// Drives the board's Aura controller over its HID interface, with no vendor software in the
+/// loop. Direct mode is taken once on acquire and held; every frame is plain colour writes.
+/// </summary>
 public sealed class DirectLightingBackend : ILightingBackend
 {
     private const int MainboardLedCount = 4;
     private const int HeaderLedCount = 120;
+    private const byte MainboardChannel = 4;
 
-    private readonly Func<ISmbusTransport> _transportFactory;
-    private ISmbusTransport? _transport;
-    private EneController? _mainboard;
+    private readonly Func<IAuraUsbTransport> _transportFactory;
+    private IAuraUsbTransport? _transport;
+    private AuraController? _controller;
 
-    public DirectLightingBackend(Func<ISmbusTransport> transportFactory)
+    public DirectLightingBackend(Func<IAuraUsbTransport> transportFactory)
     {
         ArgumentNullException.ThrowIfNull(transportFactory);
         _transportFactory = transportFactory;
@@ -25,25 +30,22 @@ public sealed class DirectLightingBackend : ILightingBackend
     public ValueTask AcquireAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (_mainboard is not null)
+        if (_controller is not null)
         {
             return ValueTask.CompletedTask;
         }
 
-        var transport = _transport ??= _transportFactory();
-        var controllers = EneDiscovery.FindControllers(transport);
-        _mainboard = controllers.Count > 0
-            ? controllers[0]
-            : throw new InvalidOperationException("No ENE lighting controller answered on the system SMBus.");
-
-        _mainboard.EnableDirectMode();
+        _transport ??= _transportFactory();
+        var controller = new AuraController(_transport);
+        controller.EnableDirectMode();
+        _controller = controller;
         return ValueTask.CompletedTask;
     }
 
     public ValueTask<IReadOnlyList<LightingDevice>> EnumerateAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        _ = RequireMainboard();
+        _ = RequireController();
         IReadOnlyList<LightingDevice> devices =
         [
             new LightingDevice("Mainboard", MainboardLedCount),
@@ -60,58 +62,57 @@ public sealed class DirectLightingBackend : ILightingBackend
         ArgumentNullException.ThrowIfNull(mapping);
         cancellationToken.ThrowIfCancellationRequested();
 
-        var mainboard = RequireMainboard();
-        mainboard.WriteColors(EneRegisters.Colors, Repeat(frame.Motherboard, MainboardLedCount));
-        mainboard.WriteColors(HeaderBase(mapping.Front), Repeat(frame.Front, HeaderLedCount));
-        mainboard.WriteColors(HeaderBase(mapping.WaterBlock), Repeat(frame.WaterBlock, HeaderLedCount));
-        mainboard.WriteColors(HeaderBase(mapping.Internal), Repeat(frame.Internal, HeaderLedCount));
-        mainboard.Commit();
+        var controller = RequireController();
+        controller.WriteChannel(MainboardChannel, Repeat(frame.Motherboard, MainboardLedCount));
+        controller.WriteChannel(Channel(mapping.Front), Repeat(frame.Front, HeaderLedCount));
+        controller.WriteChannel(Channel(mapping.WaterBlock), Repeat(frame.WaterBlock, HeaderLedCount));
+        controller.WriteChannel(Channel(mapping.Internal), Repeat(frame.Internal, HeaderLedCount));
         return ValueTask.CompletedTask;
     }
 
     public ValueTask IdentifyAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var mainboard = RequireMainboard();
-        mainboard.WriteColors(HeaderBase(ArgbChannel.Strip1), Repeat(RgbColor.Red, HeaderLedCount));
-        mainboard.WriteColors(HeaderBase(ArgbChannel.Strip2), Repeat(RgbColor.Green, HeaderLedCount));
-        mainboard.WriteColors(HeaderBase(ArgbChannel.Strip3), Repeat(RgbColor.Blue, HeaderLedCount));
-        mainboard.Commit();
+        var controller = RequireController();
+        controller.WriteChannel(Channel(ArgbChannel.Strip1), Repeat(RgbColor.Red, HeaderLedCount));
+        controller.WriteChannel(Channel(ArgbChannel.Strip2), Repeat(RgbColor.Green, HeaderLedCount));
+        controller.WriteChannel(Channel(ArgbChannel.Strip3), Repeat(RgbColor.Blue, HeaderLedCount));
         return ValueTask.CompletedTask;
     }
 
     public ValueTask BlackoutAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var mainboard = RequireMainboard();
-        mainboard.WriteColors(EneRegisters.Colors, Repeat(RgbColor.Black, MainboardLedCount));
-        mainboard.WriteColors(HeaderBase(ArgbChannel.Strip1), Repeat(RgbColor.Black, HeaderLedCount));
-        mainboard.WriteColors(HeaderBase(ArgbChannel.Strip2), Repeat(RgbColor.Black, HeaderLedCount));
-        mainboard.WriteColors(HeaderBase(ArgbChannel.Strip3), Repeat(RgbColor.Black, HeaderLedCount));
-        mainboard.Commit();
+        var controller = RequireController();
+        controller.WriteChannel(MainboardChannel, Repeat(RgbColor.Black, MainboardLedCount));
+        foreach (var strip in new[] { ArgbChannel.Strip1, ArgbChannel.Strip2, ArgbChannel.Strip3 })
+        {
+            controller.WriteChannel(Channel(strip), Repeat(RgbColor.Black, HeaderLedCount));
+        }
+
         return ValueTask.CompletedTask;
     }
 
     public ValueTask ReleaseAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        _mainboard = null;
+        _controller = null;
         return ValueTask.CompletedTask;
     }
 
     public ValueTask DisposeAsync()
     {
-        _mainboard = null;
+        _controller = null;
         _transport?.Dispose();
         _transport = null;
         return ValueTask.CompletedTask;
     }
 
-    private EneController RequireMainboard() =>
-        _mainboard ?? throw new InvalidOperationException("The ENE lighting controller has not been acquired.");
+    private AuraController RequireController() =>
+        _controller ?? throw new InvalidOperationException("The Aura lighting controller has not been acquired.");
 
-    private static ushort HeaderBase(ArgbChannel channel) =>
-        (ushort)(EneRegisters.Colors + ((int)channel * HeaderLedCount * 3));
+    /// <summary>The configuration numbers the headers from one; the controller numbers them from zero.</summary>
+    private static byte Channel(ArgbChannel channel) => (byte)((int)channel - 1);
 
     private static RgbColor[] Repeat(RgbColor color, int count)
     {
