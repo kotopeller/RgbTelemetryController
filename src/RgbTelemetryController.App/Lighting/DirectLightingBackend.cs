@@ -1,5 +1,6 @@
-using RgbTelemetryController.App.Lighting.Aura;
+﻿using RgbTelemetryController.App.Lighting.Aura;
 using RgbTelemetryController.App.Lighting.Usb;
+using RgbTelemetryController.App.Lighting.Vga;
 using RgbTelemetryController.Core.Abstractions;
 using RgbTelemetryController.Core.Color;
 using RgbTelemetryController.Core.Configuration;
@@ -18,13 +19,26 @@ public sealed class DirectLightingBackend : ILightingBackend
     private const byte MainboardChannel = 4;
 
     private readonly Func<IAuraUsbTransport> _transportFactory;
+    private readonly Func<IGpuLightingZone?> _gpuZoneFactory;
     private IAuraUsbTransport? _transport;
+    private IGpuLightingZone? _gpuZone;
     private AuraController? _controller;
 
     public DirectLightingBackend(Func<IAuraUsbTransport> transportFactory)
+        : this(transportFactory, () => null)
+    {
+    }
+
+    /// <summary>
+    /// The graphics card sits on a controller of its own, and on machines without ASUS's library
+    /// it cannot be reached at all, so its zone is optional.
+    /// </summary>
+    public DirectLightingBackend(Func<IAuraUsbTransport> transportFactory, Func<IGpuLightingZone?> gpuZoneFactory)
     {
         ArgumentNullException.ThrowIfNull(transportFactory);
+        ArgumentNullException.ThrowIfNull(gpuZoneFactory);
         _transportFactory = transportFactory;
+        _gpuZoneFactory = gpuZoneFactory;
     }
 
     public ValueTask AcquireAsync(CancellationToken cancellationToken)
@@ -36,6 +50,7 @@ public sealed class DirectLightingBackend : ILightingBackend
         }
 
         _transport ??= _transportFactory();
+        _gpuZone ??= _gpuZoneFactory();
         var controller = new AuraController(_transport);
         controller.EnableDirectMode();
         _controller = controller;
@@ -67,6 +82,7 @@ public sealed class DirectLightingBackend : ILightingBackend
         controller.WriteChannel(Channel(mapping.Front), Repeat(frame.Front, HeaderLedCount));
         controller.WriteChannel(Channel(mapping.WaterBlock), Repeat(frame.WaterBlock, HeaderLedCount));
         controller.WriteChannel(Channel(mapping.Internal), Repeat(frame.Internal, HeaderLedCount));
+        _gpuZone?.Write(frame.Gpu);
         return ValueTask.CompletedTask;
     }
 
@@ -90,6 +106,7 @@ public sealed class DirectLightingBackend : ILightingBackend
             controller.WriteChannel(Channel(strip), Repeat(RgbColor.Black, HeaderLedCount));
         }
 
+        _gpuZone?.Write(RgbColor.Black);
         return ValueTask.CompletedTask;
     }
 
@@ -105,6 +122,8 @@ public sealed class DirectLightingBackend : ILightingBackend
         _controller = null;
         _transport?.Dispose();
         _transport = null;
+        _gpuZone?.Dispose();
+        _gpuZone = null;
         return ValueTask.CompletedTask;
     }
 

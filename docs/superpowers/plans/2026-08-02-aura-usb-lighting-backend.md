@@ -689,3 +689,23 @@ Two routes remain, and they cost very differently:
    inside `AacVga_UserApp_x64.exe`, log the i2c arguments, then reimplement natively. No ASUS files
    at the end, but this is an injector plus hook library, and `Vendor_x64.dll` imports WINTRUST and
    CRYPT32, so it may verify what it is running under.
+
+### Route 1 works: the card is driven through ASUS's own library
+
+`VGA_Extra_x64.dll`, loaded straight from `C:\Program Files\ASUS\AacVGAHal`, drives the card with
+no ASUS service running. The sequence and the signatures, recovered from the disassembly and then
+confirmed against the hardware:
+
+```
+int  LoadVenderDLL(void)                                  -> 1
+int  DetectControlIC(int card)                            -> 1
+int  fnGetLedCount(int card, int zone, int* count)        -> 1, count = 4
+byte fnSetAddrLEDColor(int card, uint32* colors, int count, int zone)
+```
+
+The colour is one dword per LED, split low byte first, so `R | G<<8 | B<<16`. This card has one
+zone of four LEDs. `fnGet_GPUType(int)` faults — its real signature is something else, and it is
+not needed.
+
+Live: front blue, water block green, rear fan red, ROG logo white, card yellow, all from one
+`ApplyAsync`.

@@ -1,4 +1,4 @@
-using RgbTelemetryController.App.Lighting;
+﻿using RgbTelemetryController.App.Lighting;
 using RgbTelemetryController.App.Lighting.Aura;
 using RgbTelemetryController.Core.Color;
 using RgbTelemetryController.Core.Configuration;
@@ -128,6 +128,41 @@ public sealed class DirectLightingBackendTests
         var colors = ChannelColors(transport);
         Assert.Equal([0, 1, 2, 4], colors.Keys.Order());
         Assert.All(colors.Values, color => Assert.Equal(RgbColor.Black, color));
+    }
+
+    [Fact]
+    public async Task The_gpu_colour_reaches_the_card_and_the_card_is_cleared_on_blackout()
+    {
+        var transport = new FakeAuraUsbTransport();
+        var gpu = new FakeGpuLightingZone();
+        var backend = new DirectLightingBackend(() => transport, () => gpu);
+        await backend.AcquireAsync(CancellationToken.None);
+
+        await backend.ApplyAsync(
+            new LightingFrame(RgbColor.Black, RgbColor.Black, RgbColor.Black, new RgbColor(4, 5, 6), RgbColor.Black),
+            Mapping,
+            CancellationToken.None);
+        await backend.BlackoutAsync(CancellationToken.None);
+        await backend.DisposeAsync();
+
+        Assert.Equal([new RgbColor(4, 5, 6), RgbColor.Black], gpu.Written);
+        Assert.True(gpu.Disposed);
+    }
+
+    [Fact]
+    public async Task A_machine_without_the_card_library_still_drives_the_board()
+    {
+        var transport = new FakeAuraUsbTransport();
+        await using var backend = new DirectLightingBackend(() => transport, () => null);
+        await backend.AcquireAsync(CancellationToken.None);
+        transport.Written.Clear();
+
+        await backend.ApplyAsync(
+            new LightingFrame(RgbColor.Red, RgbColor.Red, RgbColor.Red, RgbColor.Red, RgbColor.Red),
+            Mapping,
+            CancellationToken.None);
+
+        Assert.Contains(transport.Written, report => report[1] == 0x40);
     }
 
     [Fact]

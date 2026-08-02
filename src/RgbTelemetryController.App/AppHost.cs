@@ -3,6 +3,7 @@ using RgbTelemetryController.App.Configuration;
 using RgbTelemetryController.App.Infrastructure;
 using RgbTelemetryController.App.Lighting;
 using RgbTelemetryController.App.Lighting.Usb;
+using RgbTelemetryController.App.Lighting.Vga;
 using RgbTelemetryController.App.Runtime;
 using RgbTelemetryController.App.Sensors;
 using RgbTelemetryController.App.Tray;
@@ -92,7 +93,7 @@ public sealed class AppHost : IAsyncDisposable
         {
             var config = LoadConfigurationForBootstrap(configStore);
             telemetrySource = new LibreHardwareTelemetrySource();
-            lightingBackend = new DirectLightingBackend(HidAuraUsbTransport.Open);
+            lightingBackend = new DirectLightingBackend(HidAuraUsbTransport.Open, VgaExtraGpuZone.TryOpen);
             var notifier = new WinFormsRuntimeNotifier(uiContext);
             var dependencies = new ProductionDependencies(
                 configStore,
