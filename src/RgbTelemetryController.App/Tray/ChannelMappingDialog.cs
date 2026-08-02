@@ -1,4 +1,5 @@
-using RgbTelemetryController.Core.Configuration;
+﻿using RgbTelemetryController.Core.Configuration;
+using RgbTelemetryController.Core.Lighting;
 
 namespace RgbTelemetryController.App.Tray;
 
@@ -18,7 +19,7 @@ public sealed class ChannelMappingDialog : Form
     {
         Text = "Identify ARGB channels";
         AutoScaleMode = AutoScaleMode.Font;
-        ClientSize = new(360, 210);
+        ClientSize = new(380, 250);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;
@@ -50,10 +51,45 @@ public sealed class ChannelMappingDialog : Form
         var selector = new ComboBox
         {
             Dock = DockStyle.Fill,
-            DropDownStyle = ComboBoxStyle.DropDownList
+            DropDownStyle = ComboBoxStyle.DropDownList,
+            DrawMode = DrawMode.OwnerDrawFixed,
+            ItemHeight = 18
         };
-        selector.Items.AddRange(["Strip 1", "Strip 2", "Strip 3"]);
+
+        // The list is the identification colours themselves: a strip number means nothing to
+        // someone looking at their case, a colour does.
+        foreach (var channel in IdentificationPalette.Channels)
+        {
+            selector.Items.Add(IdentificationPalette.NameFor(channel));
+        }
+
+        selector.DrawItem += DrawColorItem;
         return selector;
+    }
+
+    private static void DrawColorItem(object? sender, DrawItemEventArgs e)
+    {
+        e.DrawBackground();
+        if (e.Index < 0)
+        {
+            return;
+        }
+
+        var channel = IdentificationPalette.Channels[e.Index];
+        var color = IdentificationPalette.ColorFor(channel);
+        var swatch = new Rectangle(e.Bounds.Left + 3, e.Bounds.Top + 3, 22, e.Bounds.Height - 6);
+        using (var brush = new SolidBrush(Color.FromArgb(color.R, color.G, color.B)))
+        {
+            e.Graphics.FillRectangle(brush, swatch);
+        }
+
+        e.Graphics.DrawRectangle(Pens.Gray, swatch);
+        TextRenderer.DrawText(
+            e.Graphics,
+            IdentificationPalette.NameFor(channel),
+            e.Font ?? SystemFonts.DefaultFont,
+            new Point(swatch.Right + 6, e.Bounds.Top + 1),
+            e.ForeColor);
     }
 
     private TableLayoutPanel CreateLayout(Button saveButton, Button cancelButton)
@@ -63,20 +99,30 @@ public sealed class ChannelMappingDialog : Form
             Dock = DockStyle.Fill,
             Padding = new(12),
             ColumnCount = 2,
-            RowCount = 5
+            RowCount = 6
         };
         layout.ColumnStyles.Add(new(SizeType.Percent, 42));
         layout.ColumnStyles.Add(new(SizeType.Percent, 58));
         layout.RowStyles.Add(new(SizeType.AutoSize));
         layout.RowStyles.Add(new(SizeType.AutoSize));
         layout.RowStyles.Add(new(SizeType.AutoSize));
+        layout.RowStyles.Add(new(SizeType.AutoSize));
         layout.RowStyles.Add(new(SizeType.Percent, 100));
         layout.RowStyles.Add(new(SizeType.AutoSize));
 
-        AddRow(layout, 0, "Front", _frontSelector);
-        AddRow(layout, 1, "Water block", _waterBlockSelector);
-        AddRow(layout, 2, "Internal zone", _internalSelector);
-        layout.Controls.Add(_validationMessage, 0, 3);
+        var instructions = new Label
+        {
+            Text = "Each header is lit right now. For every zone, pick the colour you see on it.",
+            AutoSize = true,
+            Dock = DockStyle.Fill
+        };
+        layout.Controls.Add(instructions, 0, 0);
+        layout.SetColumnSpan(instructions, 2);
+
+        AddRow(layout, 1, "Front", _frontSelector);
+        AddRow(layout, 2, "Water block", _waterBlockSelector);
+        AddRow(layout, 3, "Internal zone", _internalSelector);
+        layout.Controls.Add(_validationMessage, 0, 4);
         layout.SetColumnSpan(_validationMessage, 2);
 
         var buttons = new FlowLayoutPanel
@@ -88,7 +134,7 @@ public sealed class ChannelMappingDialog : Form
         };
         buttons.Controls.Add(cancelButton);
         buttons.Controls.Add(saveButton);
-        layout.Controls.Add(buttons, 0, 4);
+        layout.Controls.Add(buttons, 0, 5);
         layout.SetColumnSpan(buttons, 2);
         return layout;
     }

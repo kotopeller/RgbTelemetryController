@@ -90,9 +90,11 @@ public sealed class DirectLightingBackend : ILightingBackend
     {
         cancellationToken.ThrowIfCancellationRequested();
         var controller = RequireController();
-        controller.WriteChannel(Channel(ArgbChannel.Strip1), Repeat(RgbColor.Red, HeaderLedCount));
-        controller.WriteChannel(Channel(ArgbChannel.Strip2), Repeat(RgbColor.Green, HeaderLedCount));
-        controller.WriteChannel(Channel(ArgbChannel.Strip3), Repeat(RgbColor.Blue, HeaderLedCount));
+        foreach (var strip in IdentificationPalette.Channels)
+        {
+            controller.WriteChannel(Channel(strip), Repeat(IdentificationPalette.ColorFor(strip), HeaderLedCount));
+        }
+
         return ValueTask.CompletedTask;
     }
 

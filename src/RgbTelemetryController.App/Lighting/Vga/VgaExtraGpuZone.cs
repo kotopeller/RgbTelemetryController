@@ -29,17 +29,25 @@ public sealed class VgaExtraGpuZone : IGpuLightingZone
         _colors = Marshal.AllocHGlobal(ledCount * sizeof(int));
     }
 
-    /// <summary>The library's path, or null when ASUS's files are not installed.</summary>
-    public static string? LibraryPath
+    /// <summary>The library's path, or null when none of the places we look holds it.</summary>
+    public static string? LibraryPath =>
+        CandidatePaths(
+            AppContext.BaseDirectory,
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles))
+        .FirstOrDefault(File.Exists);
+
+    /// <summary>
+    /// Where the library may live, nearest first: a copy shipped beside the application outlives
+    /// an Armoury Crate uninstall, which takes the ASUS directory with it.
+    /// </summary>
+    public static IEnumerable<string> CandidatePaths(string baseDirectory, string programFiles)
     {
-        get
-        {
-            var path = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-                LibraryDirectory,
-                LibraryName);
-            return File.Exists(path) ? path : null;
-        }
+        ArgumentNullException.ThrowIfNull(baseDirectory);
+        ArgumentNullException.ThrowIfNull(programFiles);
+
+        yield return Path.Combine(baseDirectory, "AacVGAHal", LibraryName);
+        yield return Path.Combine(baseDirectory, LibraryName);
+        yield return Path.Combine(programFiles, LibraryDirectory, LibraryName);
     }
 
     /// <summary>Opens the card's lighting, or returns null when it cannot be reached.</summary>
