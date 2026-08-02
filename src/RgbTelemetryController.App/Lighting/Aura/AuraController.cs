@@ -29,9 +29,14 @@ public sealed class AuraController
 
     public void EnableDirectMode() => _transport.WriteReport(AuraReports.DirectModeRequest());
 
-    public void WriteChannel(byte channel, IReadOnlyList<RgbColor> colors)
+    /// <summary>
+    /// Writes the whole LED stream: one start-of-update, then as many colour reports as
+    /// the stream needs. The controller addresses its zones as one flat sequence.
+    /// </summary>
+    public void WriteFrame(IReadOnlyList<RgbColor> colors)
     {
         ArgumentNullException.ThrowIfNull(colors);
+        _transport.WriteReport(AuraReports.StartUpdate());
 
         var written = 0;
         while (written < colors.Count)
@@ -43,11 +48,9 @@ public sealed class AuraController
                 slice[index] = colors[written + index];
             }
 
-            _transport.WriteReport(AuraReports.DirectWrite(channel, (byte)written, slice));
+            _transport.WriteReport(AuraReports.SetColors((byte)written, slice));
             written += count;
         }
-
-        _transport.WriteReport(AuraReports.Commit(channel));
     }
 
     private byte[] Request(byte[] report)

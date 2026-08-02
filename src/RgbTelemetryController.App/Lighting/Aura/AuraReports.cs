@@ -14,8 +14,8 @@ public static class AuraReports
     private const byte FirmwareCommand = 0x82;
     private const byte ConfigTableCommand = 0xB0;
     private const byte DirectModeCommand = 0x52;
-    private const byte DirectWriteCommand = 0x40;
-    private const byte CommitCommand = 0x3F;
+    private const byte StartUpdateCommand = 0x35;
+    private const byte SetColorsCommand = 0x36;
 
     public static byte[] FirmwareRequest() => Create(FirmwareCommand);
 
@@ -30,7 +30,19 @@ public static class AuraReports
         return report;
     }
 
-    public static byte[] DirectWrite(byte channel, byte start, IReadOnlyList<RgbColor> colors)
+    /// <summary>Leaves the controller's own effect engine so written colours survive.</summary>
+    public static byte[] StartUpdate()
+    {
+        var report = Create(StartUpdateCommand);
+        report[2] = 0x00;
+        report[3] = 0x00;
+        report[4] = 0x00;
+        report[5] = 0x01;
+        return report;
+    }
+
+    /// <summary>One block of the flat LED stream, starting at <paramref name="offset"/> LEDs in.</summary>
+    public static byte[] SetColors(byte offset, IReadOnlyList<RgbColor> colors)
     {
         ArgumentNullException.ThrowIfNull(colors);
         if (colors.Count > MaximumColorsPerReport)
@@ -38,29 +50,21 @@ public static class AuraReports
             throw new ArgumentOutOfRangeException(
                 nameof(colors),
                 colors.Count,
-                $"A direct write carries at most {MaximumColorsPerReport} colours.");
+                $"A colour report carries at most {MaximumColorsPerReport} colours.");
         }
 
-        var report = Create(DirectWriteCommand);
-        report[2] = channel;
-        report[3] = start;
-        report[4] = (byte)colors.Count;
+        var report = Create(SetColorsCommand);
+        report[2] = offset;
+        report[3] = 0xFF;
+        report[4] = 0x00;
         for (var index = 0; index < colors.Count; index++)
         {
-            var offset = ColorOffset + (index * 3);
-            report[offset] = colors[index].R;
-            report[offset + 1] = colors[index].G;
-            report[offset + 2] = colors[index].B;
+            var position = ColorOffset + (index * 3);
+            report[position] = colors[index].R;
+            report[position + 1] = colors[index].G;
+            report[position + 2] = colors[index].B;
         }
 
-        return report;
-    }
-
-    public static byte[] Commit(byte channel)
-    {
-        var report = Create(CommitCommand);
-        report[2] = channel;
-        report[3] = 0xFF;
         return report;
     }
 

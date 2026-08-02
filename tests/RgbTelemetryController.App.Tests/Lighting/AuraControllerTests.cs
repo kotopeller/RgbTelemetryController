@@ -32,36 +32,32 @@ public sealed class AuraControllerTests
     }
 
     [Fact]
-    public void Channel_write_sends_the_colours_then_the_commit_for_that_channel()
+    public void Frame_write_starts_the_update_then_streams_the_colours()
     {
         var transport = new FakeAuraUsbTransport();
 
-        new AuraController(transport).WriteChannel(1, [RgbColor.Green]);
+        new AuraController(transport).WriteFrame([RgbColor.Green]);
 
         Assert.Equal(2, transport.Written.Count);
-        Assert.Equal(0x40, transport.Written[0][1]);
-        Assert.Equal(1, transport.Written[0][2]);
-        Assert.Equal<byte[]>([0, 255, 0], transport.Written[0][5..8]);
-        Assert.Equal(0x3F, transport.Written[1][1]);
-        Assert.Equal(1, transport.Written[1][2]);
+        Assert.Equal(0x35, transport.Written[0][1]);
+        Assert.Equal(0x36, transport.Written[1][1]);
+        Assert.Equal(0, transport.Written[1][2]);
+        Assert.Equal<byte[]>([0, 255, 0], transport.Written[1][5..8]);
     }
 
     [Fact]
-    public void A_channel_longer_than_one_report_is_split_and_committed_once()
+    public void A_frame_longer_than_one_report_is_split_by_offset()
     {
         var transport = new FakeAuraUsbTransport();
         var colors = new RgbColor[AuraReports.MaximumColorsPerReport + 5];
         Array.Fill(colors, RgbColor.Blue);
 
-        new AuraController(transport).WriteChannel(2, colors);
+        new AuraController(transport).WriteFrame(colors);
 
-        var writes = transport.Written.Where(report => report[1] == 0x40).ToArray();
-        var commits = transport.Written.Where(report => report[1] == 0x3F).ToArray();
-        Assert.Equal(2, writes.Length);
-        Assert.Single(commits);
-        Assert.Equal(0, writes[0][3]);
-        Assert.Equal(AuraReports.MaximumColorsPerReport, writes[0][4]);
-        Assert.Equal(AuraReports.MaximumColorsPerReport, writes[1][3]);
-        Assert.Equal(5, writes[1][4]);
+        var blocks = transport.Written.Where(report => report[1] == 0x36).ToArray();
+        Assert.Equal(2, blocks.Length);
+        Assert.Equal(0, blocks[0][2]);
+        Assert.Equal(AuraReports.MaximumColorsPerReport, blocks[1][2]);
+        Assert.Single(transport.Written, report => report[1] == 0x35);
     }
 }
