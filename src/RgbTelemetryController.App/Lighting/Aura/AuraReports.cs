@@ -14,8 +14,9 @@ public static class AuraReports
     private const byte FirmwareCommand = 0x82;
     private const byte ConfigTableCommand = 0xB0;
     private const byte DirectModeCommand = 0x52;
-    private const byte StartUpdateCommand = 0x35;
-    private const byte SetColorsCommand = 0x36;
+    private const byte DirectWriteCommand = 0x40;
+    private const byte ApplyCommand = 0x3F;
+    private const byte ApplyMagic = 0x55;
 
     public static byte[] FirmwareRequest() => Create(FirmwareCommand);
 
@@ -30,19 +31,19 @@ public static class AuraReports
         return report;
     }
 
-    /// <summary>Leaves the controller's own effect engine so written colours survive.</summary>
-    public static byte[] StartUpdate()
+    /// <summary>Applies everything written since the last apply. The magic byte is from the capture.</summary>
+    public static byte[] Apply()
     {
-        var report = Create(StartUpdateCommand);
-        report[2] = 0x00;
-        report[3] = 0x00;
-        report[4] = 0x00;
-        report[5] = 0x01;
+        var report = Create(ApplyCommand);
+        report[2] = ApplyMagic;
         return report;
     }
 
-    /// <summary>One block of the flat LED stream, starting at <paramref name="offset"/> LEDs in.</summary>
-    public static byte[] SetColors(byte offset, IReadOnlyList<RgbColor> colors)
+    /// <summary>
+    /// Colours for one channel, starting <paramref name="offset"/> LEDs in. Layout taken from a
+    /// capture of the vendor software: command, channel, offset, count, then red/green/blue each.
+    /// </summary>
+    public static byte[] DirectWrite(byte channel, byte offset, IReadOnlyList<RgbColor> colors)
     {
         ArgumentNullException.ThrowIfNull(colors);
         if (colors.Count > MaximumColorsPerReport)
@@ -53,10 +54,10 @@ public static class AuraReports
                 $"A colour report carries at most {MaximumColorsPerReport} colours.");
         }
 
-        var report = Create(SetColorsCommand);
-        report[2] = offset;
-        report[3] = 0xFF;
-        report[4] = 0x00;
+        var report = Create(DirectWriteCommand);
+        report[2] = channel;
+        report[3] = offset;
+        report[4] = (byte)colors.Count;
         for (var index = 0; index < colors.Count; index++)
         {
             var position = ColorOffset + (index * 3);
@@ -80,3 +81,4 @@ public static class AuraReports
         return report;
     }
 }
+

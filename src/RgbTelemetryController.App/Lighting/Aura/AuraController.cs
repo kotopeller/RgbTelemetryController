@@ -33,10 +33,9 @@ public sealed class AuraController
     /// Writes the whole LED stream: one start-of-update, then as many colour reports as
     /// the stream needs. The controller addresses its zones as one flat sequence.
     /// </summary>
-    public void WriteFrame(IReadOnlyList<RgbColor> colors)
+    public void WriteChannel(byte channel, IReadOnlyList<RgbColor> colors)
     {
         ArgumentNullException.ThrowIfNull(colors);
-        _transport.WriteReport(AuraReports.StartUpdate());
 
         var written = 0;
         while (written < colors.Count)
@@ -48,10 +47,13 @@ public sealed class AuraController
                 slice[index] = colors[written + index];
             }
 
-            _transport.WriteReport(AuraReports.SetColors((byte)written, slice));
+            _transport.WriteReport(AuraReports.DirectWrite(channel, (byte)written, slice));
             written += count;
         }
     }
+
+    /// <summary>Pushes everything written since the last call to the LEDs.</summary>
+    public void Apply() => _transport.WriteReport(AuraReports.Apply());
 
     private byte[] Request(byte[] report)
     {

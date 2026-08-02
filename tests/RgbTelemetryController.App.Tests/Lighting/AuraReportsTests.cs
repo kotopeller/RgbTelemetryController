@@ -13,8 +13,8 @@ public sealed class AuraReportsTests
             AuraReports.FirmwareRequest(),
             AuraReports.ConfigTableRequest(),
             AuraReports.DirectModeRequest(),
-            AuraReports.StartUpdate(),
-            AuraReports.SetColors(0, [RgbColor.Red])
+            AuraReports.Apply(),
+            AuraReports.DirectWrite(1, 0, [RgbColor.Red])
         ];
 
         Assert.All(reports, report =>
@@ -38,17 +38,17 @@ public sealed class AuraReportsTests
     }
 
     [Fact]
-    public void Start_of_update_carries_its_documented_payload()
+    public void Apply_carries_the_captured_magic_byte()
     {
-        Assert.Equal<byte[]>([0xEC, 0x35, 0x00, 0x00, 0x00, 0x01], AuraReports.StartUpdate()[..6]);
+        Assert.Equal<byte[]>([0xEC, 0x3F, 0x55], AuraReports.Apply()[..3]);
     }
 
     [Fact]
-    public void Colour_report_carries_its_offset_then_rgb_triples()
+    public void Colour_report_carries_channel_offset_count_then_rgb_triples()
     {
-        var report = AuraReports.SetColors(7, [new RgbColor(1, 2, 3), new RgbColor(4, 5, 6)]);
+        var report = AuraReports.DirectWrite(1, 7, [new RgbColor(1, 2, 3), new RgbColor(4, 5, 6)]);
 
-        Assert.Equal<byte[]>([0xEC, 0x36, 7, 0xFF, 0x00, 1, 2, 3, 4, 5, 6], report[..11]);
+        Assert.Equal<byte[]>([0xEC, 0x40, 1, 7, 2, 1, 2, 3, 4, 5, 6], report[..11]);
         Assert.All(report[11..], value => Assert.Equal(0, value));
     }
 
@@ -57,8 +57,9 @@ public sealed class AuraReportsTests
     {
         var tooMany = new RgbColor[AuraReports.MaximumColorsPerReport + 1];
 
-        Assert.Throws<ArgumentOutOfRangeException>(() => AuraReports.SetColors(0, tooMany));
+        Assert.Throws<ArgumentOutOfRangeException>(() => AuraReports.DirectWrite(1, 0, tooMany));
     }
 
 }
+
 

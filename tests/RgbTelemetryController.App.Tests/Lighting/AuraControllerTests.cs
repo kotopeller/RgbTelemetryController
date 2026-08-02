@@ -32,32 +32,31 @@ public sealed class AuraControllerTests
     }
 
     [Fact]
-    public void Frame_write_starts_the_update_then_streams_the_colours()
+    public void Channel_write_uses_the_captured_direct_command()
     {
         var transport = new FakeAuraUsbTransport();
 
-        new AuraController(transport).WriteFrame([RgbColor.Green]);
+        new AuraController(transport).WriteChannel(1, [RgbColor.Green]);
 
-        Assert.Equal(2, transport.Written.Count);
-        Assert.Equal(0x35, transport.Written[0][1]);
-        Assert.Equal(0x36, transport.Written[1][1]);
-        Assert.Equal(0, transport.Written[1][2]);
-        Assert.Equal<byte[]>([0, 255, 0], transport.Written[1][5..8]);
+        var report = Assert.Single(transport.Written);
+        Assert.Equal(0x40, report[1]);
+        Assert.Equal(1, report[2]);
+        Assert.Equal<byte[]>([0, 255, 0], report[5..8]);
     }
 
     [Fact]
-    public void A_frame_longer_than_one_report_is_split_by_offset()
+    public void A_channel_longer_than_one_report_is_split_by_offset()
     {
         var transport = new FakeAuraUsbTransport();
         var colors = new RgbColor[AuraReports.MaximumColorsPerReport + 5];
         Array.Fill(colors, RgbColor.Blue);
 
-        new AuraController(transport).WriteFrame(colors);
+        new AuraController(transport).WriteChannel(2, colors);
 
-        var blocks = transport.Written.Where(report => report[1] == 0x36).ToArray();
+        var blocks = transport.Written.Where(report => report[1] == 0x40).ToArray();
         Assert.Equal(2, blocks.Length);
-        Assert.Equal(0, blocks[0][2]);
-        Assert.Equal(AuraReports.MaximumColorsPerReport, blocks[1][2]);
-        Assert.Single(transport.Written, report => report[1] == 0x35);
+        Assert.Equal(0, blocks[0][3]);
+        Assert.Equal(AuraReports.MaximumColorsPerReport, blocks[1][3]);
     }
 }
+
