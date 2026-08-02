@@ -19,7 +19,7 @@ public sealed class ChannelMappingDialog : Form
     {
         Text = "Identify ARGB channels";
         AutoScaleMode = AutoScaleMode.Font;
-        ClientSize = new(380, 250);
+        ClientSize = new(440, 250);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;
@@ -101,8 +101,8 @@ public sealed class ChannelMappingDialog : Form
             ColumnCount = 2,
             RowCount = 6
         };
-        layout.ColumnStyles.Add(new(SizeType.Percent, 42));
         layout.ColumnStyles.Add(new(SizeType.Percent, 58));
+        layout.ColumnStyles.Add(new(SizeType.Percent, 42));
         layout.RowStyles.Add(new(SizeType.AutoSize));
         layout.RowStyles.Add(new(SizeType.AutoSize));
         layout.RowStyles.Add(new(SizeType.AutoSize));
@@ -119,9 +119,9 @@ public sealed class ChannelMappingDialog : Form
         layout.Controls.Add(instructions, 0, 0);
         layout.SetColumnSpan(instructions, 2);
 
-        AddRow(layout, 1, "Front", _frontSelector);
+        AddRow(layout, 1, "Front (visible from outside)", _frontSelector);
         AddRow(layout, 2, "Water block", _waterBlockSelector);
-        AddRow(layout, 3, "Internal zone", _internalSelector);
+        AddRow(layout, 3, "Interior (stays lit in Interior only)", _internalSelector);
         layout.Controls.Add(_validationMessage, 0, 4);
         layout.SetColumnSpan(_validationMessage, 2);
 
