@@ -709,3 +709,26 @@ not needed.
 
 Live: front blue, water block green, rear fan red, ROG logo white, card yellow, all from one
 `ApplyAsync`.
+
+### The controller's own configuration, as a restore point
+
+Read from this board with `EC B0` after Armoury Crate was uninstalled, so it is what the
+controller holds in flash today:
+
+```
+30 00 00 1E 9F 03 | 01 00 00 78 3C 00 | 01 00 00 78 3C 00 | 01 00 00 78 3C 00 | 00 …
+```
+
+Byte 0 echoes the reply command (`0x30`), then three identical six-byte descriptors, one per
+addressable header: `0x78` = 120 LEDs each, Gen1. Firmware reports `ULA3-AR32-0309`.
+
+This is worth keeping because the header generation and LED count are set **only** from Armoury
+Crate, and that is gone. Reading the table still works — `AuraController.ReadConfigTable` does it
+with no vendor software present — but the write side was never captured: nobody toggled Gen1/Gen2
+while USBPcap was recording, and by the time it mattered the vendor software was uninstalled.
+That was an avoidable miss; the capture window was open for hours.
+
+If the configuration ever has to change (different strips, a different LED count, Gen2 devices),
+the write command is very likely in the `0x36` family the hand-over sequence already uses. Probing
+for it is bounded work rather than a gamble, because the bytes above are a known-good state to
+return to.
