@@ -1,4 +1,4 @@
-using LibreHardwareMonitor.Hardware;
+﻿using LibreHardwareMonitor.Hardware;
 using RgbTelemetryController.Core.Abstractions;
 using RgbTelemetryController.Core.Telemetry;
 
@@ -76,9 +76,43 @@ internal interface ILhmTelemetryReader : IDisposable
     RawTelemetry Read();
 }
 
+/// <summary>
+/// Decides when to re-enumerate after the graphics card fails to show up. The library lists
+/// hardware once, when it is opened, and at boot this application can win the race against the
+/// display driver and come up with no GPU at all. Retries are spaced out and bounded, so a
+/// machine that genuinely has no supported card stops paying for them.
+/// </summary>
+internal sealed class MissingGpuRetry
+{
+    private const int ReadsBetweenAttempts = 10;
+    private const int MaximumAttempts = 6;
+
+    private int _readsWithoutGpu;
+    private int _attempts;
+
+    public bool ShouldReopen(bool gpuPresent)
+    {
+        if (gpuPresent)
+        {
+            _readsWithoutGpu = 0;
+            return false;
+        }
+
+        _readsWithoutGpu++;
+        if (_readsWithoutGpu % ReadsBetweenAttempts != 0 || _attempts >= MaximumAttempts)
+        {
+            return false;
+        }
+
+        _attempts++;
+        return true;
+    }
+}
+
 internal sealed class LhmTelemetryReader : ILhmTelemetryReader
 {
     private readonly Computer _computer;
+    private readonly MissingGpuRetry _missingGpu = new();
     private readonly object _sync = new();
     private bool _disposed;
 
@@ -97,6 +131,12 @@ internal sealed class LhmTelemetryReader : ILhmTelemetryReader
         lock (_sync)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+
+            if (_missingGpu.ShouldReopen(HasGpu()))
+            {
+                _computer.Close();
+                _computer.Open();
+            }
 
             var readings = new List<HardwareSensorReading>();
             foreach (var hardware in _computer.Hardware)
@@ -121,6 +161,9 @@ internal sealed class LhmTelemetryReader : ILhmTelemetryReader
             _computer.Close();
         }
     }
+
+    private bool HasGpu() => _computer.Hardware.Any(hardware =>
+        hardware.HardwareType is HardwareType.GpuNvidia or HardwareType.GpuAmd or HardwareType.GpuIntel);
 
     private static void UpdateAndCollect(IHardware hardware, ICollection<HardwareSensorReading> readings)
     {
