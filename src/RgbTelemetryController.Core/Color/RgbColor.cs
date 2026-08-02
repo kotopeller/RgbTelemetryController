@@ -1,4 +1,4 @@
-namespace RgbTelemetryController.Core.Color;
+﻿namespace RgbTelemetryController.Core.Color;
 
 public readonly record struct RgbColor(byte R, byte G, byte B)
 {
@@ -8,6 +8,17 @@ public readonly record struct RgbColor(byte R, byte G, byte B)
     public static readonly RgbColor Green = new(0, 255, 0);
     public static readonly RgbColor Blue = new(0, 0, 255);
     public static readonly RgbColor Yellow = new(255, 255, 0);
+
+    /// <summary>The same hue at a fraction of the output, for the brightness setting.</summary>
+    public RgbColor Scale(int percent)
+    {
+        var factor = Math.Clamp(percent, 0, 100) / 100d;
+
+        static byte Channel(byte value, double factor) =>
+            (byte)Math.Round(value * factor, MidpointRounding.AwayFromZero);
+
+        return new(Channel(R, factor), Channel(G, factor), Channel(B, factor));
+    }
 
     public static RgbColor Lerp(RgbColor from, RgbColor to, double amount)
     {

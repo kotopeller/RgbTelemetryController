@@ -124,6 +124,26 @@ public sealed class ControllerLoop
         }
     }
 
+    public async ValueTask SetBrightnessAsync(int percent, CancellationToken cancellationToken)
+    {
+        if (percent is < 0 or > 100)
+        {
+            throw new ArgumentOutOfRangeException(nameof(percent));
+        }
+
+        await _iterationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var updated = _config with { BrightnessPercent = percent };
+            await PersistConfigAsync(updated, cancellationToken).ConfigureAwait(false);
+            SetConfig(updated);
+        }
+        finally
+        {
+            _iterationGate.Release();
+        }
+    }
+
     public async ValueTask<bool> IdentifyChannelsAsync(
         Func<CancellationToken, ValueTask<ChannelMapping?>> showDialogAsync,
         CancellationToken cancellationToken)
@@ -351,7 +371,7 @@ public sealed class ControllerLoop
         }
 
         var colors = _colorPolicy.Map(tracked);
-        var frame = LightingPolicy.Build(mode, colors, _config.MotherboardEnabled);
+        var frame = LightingPolicy.Build(mode, colors, _config.MotherboardEnabled).Scaled(_config.BrightnessPercent);
         try
         {
             await _lightingBackend.ApplyAsync(frame, _config.Channels, cancellationToken).ConfigureAwait(false);

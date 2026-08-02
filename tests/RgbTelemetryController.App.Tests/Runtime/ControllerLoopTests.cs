@@ -67,6 +67,22 @@ public sealed class ControllerLoopTests
     }
 
     [Fact]
+    public async Task Brightness_dims_the_frame_the_loop_applies_and_survives_a_restart()
+    {
+        var fixture = ControllerFixture.Create(new RawTelemetry(70, 60, 10, 90));
+
+        await fixture.Controller.SetBrightnessAsync(50, CancellationToken.None);
+        await fixture.Controller.RunIterationAsync(fixture.Now, CancellationToken.None);
+
+        var applied = Assert.Single(fixture.Lighting.Applied);
+        Assert.Equal(
+            new LightingFrame(RgbColor.Yellow, RgbColor.Green, RgbColor.Yellow, RgbColor.Red, RgbColor.Yellow)
+                .Scaled(50),
+            applied.Frame);
+        Assert.Equal(50, fixture.ConfigStore.Current.BrightnessPercent);
+    }
+
+    [Fact]
     public async Task Configured_gradient_high_endpoints_bypass_smoothing_for_temperature_and_load()
     {
         var config = ControllerFixture.DefaultConfig with

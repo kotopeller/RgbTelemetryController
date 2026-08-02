@@ -1,4 +1,4 @@
-using System.Text.Json.Serialization;
+﻿using System.Text.Json.Serialization;
 using RgbTelemetryController.Core.Color;
 using RgbTelemetryController.Core.Lighting;
 
@@ -46,6 +46,9 @@ public sealed record ControllerConfig
 
     public bool MotherboardEnabled { get; init; } = true;
 
+    /// <summary>How much of each colour actually reaches the LEDs, 0 to 100.</summary>
+    public int BrightnessPercent { get; init; } = 100;
+
     public double SampleIntervalSeconds { get; init; } = 1;
 
     public double SmoothingTimeConstantSeconds { get; init; } = 1.5;
@@ -70,6 +73,13 @@ public sealed record ControllerConfig
         if (!Enum.IsDefined(LastMode))
         {
             throw new ArgumentOutOfRangeException(nameof(LastMode), "The operating mode must be valid.");
+        }
+
+        if (BrightnessPercent is < 0 or > 100)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(BrightnessPercent),
+                "The brightness must be between 0 and 100 percent.");
         }
 
         if (!IsSafeTimingSeconds(SampleIntervalSeconds))

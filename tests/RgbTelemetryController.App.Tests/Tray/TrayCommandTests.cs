@@ -204,12 +204,23 @@ public sealed class TrayCommandTests
                 "Interior only",
                 "All off",
                 null,
+                "Brightness 25%",
+                "Brightness 50%",
+                "Brightness 75%",
+                "Brightness 100%",
+                null,
                 "Identify ARGB channels",
                 "Open log",
                 null,
                 "Exit"
             ],
             TrayMenuDefinition.Labels);
+    }
+
+    [Fact]
+    public void Brightness_levels_run_from_dim_to_full()
+    {
+        Assert.Equal([25, 50, 75, 100], TrayMenuDefinition.BrightnessLevels);
     }
 
     [Fact]

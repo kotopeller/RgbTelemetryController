@@ -1,4 +1,4 @@
-using RgbTelemetryController.App.Runtime;
+﻿using RgbTelemetryController.App.Runtime;
 using RgbTelemetryController.Core.Configuration;
 using RgbTelemetryController.Core.Lighting;
 
@@ -38,6 +38,21 @@ public sealed class TrayCommandModel
         try
         {
             await _controller.SetModeAsync(mode, cancellationToken);
+        }
+        finally
+        {
+            _mutationGate.Release();
+        }
+    }
+
+    public bool IsBrightnessChecked(int percent) => Config.BrightnessPercent == percent;
+
+    public async Task SelectBrightnessAsync(int percent, CancellationToken cancellationToken)
+    {
+        await _mutationGate.WaitAsync(cancellationToken);
+        try
+        {
+            await _controller.SetBrightnessAsync(percent, cancellationToken);
         }
         finally
         {

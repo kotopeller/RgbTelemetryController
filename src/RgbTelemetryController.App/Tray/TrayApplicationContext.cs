@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using RgbTelemetryController.App.Runtime;
 using RgbTelemetryController.Core.Lighting;
 
@@ -57,6 +57,7 @@ public sealed class TrayApplicationContext : ApplicationContext, IAppTrayLifetim
     private readonly ToolStripMenuItem _dynamicItem;
     private readonly ToolStripMenuItem _interiorItem;
     private readonly ToolStripMenuItem _allOffItem;
+    private readonly IReadOnlyDictionary<int, ToolStripMenuItem> _brightnessItems;
     private readonly System.Windows.Forms.Timer _tooltipTimer;
     private Task? _loopTask;
     private Task? _stopTask;
@@ -88,6 +89,8 @@ public sealed class TrayApplicationContext : ApplicationContext, IAppTrayLifetim
         _dynamicItem = FindModeItem(menuItems, OperatingMode.Dynamic);
         _interiorItem = FindModeItem(menuItems, OperatingMode.InteriorOnly);
         _allOffItem = FindModeItem(menuItems, OperatingMode.AllOff);
+        _brightnessItems = TrayMenuDefinition.BrightnessLevels
+            .ToDictionary(level => level, level => FindBrightnessItem(menuItems, level));
         var menu = new ContextMenuStrip();
         menu.Items.AddRange(menuItems);
 
@@ -181,6 +184,7 @@ public sealed class TrayApplicationContext : ApplicationContext, IAppTrayLifetim
             TrayMenuCommand.Dynamic => CreateModeItem(entry.Label!, OperatingMode.Dynamic),
             TrayMenuCommand.InteriorOnly => CreateModeItem(entry.Label!, OperatingMode.InteriorOnly),
             TrayMenuCommand.AllOff => CreateModeItem(entry.Label!, OperatingMode.AllOff),
+            TrayMenuCommand.Brightness => CreateBrightnessItem(entry.Label!, entry.Value!.Value),
             _ => new ToolStripMenuItem(entry.Label)
         };
 
@@ -198,6 +202,26 @@ public sealed class TrayApplicationContext : ApplicationContext, IAppTrayLifetim
         }
 
         return item;
+    }
+
+    private ToolStripMenuItem CreateBrightnessItem(string label, int percent)
+    {
+        var item = new ToolStripMenuItem(label) { Tag = new BrightnessLevel(percent) };
+        item.Click += OnBrightnessClick;
+        return item;
+    }
+
+    private static ToolStripMenuItem FindBrightnessItem(IEnumerable<ToolStripItem> items, int percent) =>
+        items.OfType<ToolStripMenuItem>().Single(item => Equals(item.Tag, new BrightnessLevel(percent)));
+
+    private async void OnBrightnessClick(object? sender, EventArgs e)
+    {
+        await ExecuteUiCommandAsync(async () =>
+        {
+            var level = (BrightnessLevel)((ToolStripMenuItem)sender!).Tag!;
+            await _commands.SelectBrightnessAsync(level.Percent, _lifetime.Token);
+            UpdateModeChecks();
+        });
     }
 
     private static ToolStripMenuItem FindModeItem(
@@ -352,6 +376,10 @@ public sealed class TrayApplicationContext : ApplicationContext, IAppTrayLifetim
         _dynamicItem.Checked = _commands.IsModeChecked(OperatingMode.Dynamic);
         _interiorItem.Checked = _commands.IsModeChecked(OperatingMode.InteriorOnly);
         _allOffItem.Checked = _commands.IsModeChecked(OperatingMode.AllOff);
+        foreach (var (percent, item) in _brightnessItems)
+        {
+            item.Checked = _commands.IsBrightnessChecked(percent);
+        }
     }
 
     private void DisposeTraySurface()
