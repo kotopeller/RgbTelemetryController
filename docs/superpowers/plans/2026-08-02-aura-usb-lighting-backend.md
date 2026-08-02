@@ -663,3 +663,29 @@ So the card's lighting is reachable neither through NVIDIA's illumination API no
 bus. Armoury Crate must reach it by some other path. Until that is understood, the GPU zone stays
 unimplemented: `LightingFrame.Gpu` is computed and then dropped by `DirectLightingBackend`, and
 the card keeps whatever colour was last set in Armoury Crate.
+
+### How Armoury Crate reaches the card, and why we cannot follow it yet
+
+The chain on disk, all under `C:\Program Files\ASUS\AacVGAHal\`:
+
+`AacVgaHal_x64.dll` (`AuraVGAController`) → loads `LED_DLL_forMB_x64.dll` → `VGA_Extra_x64.dll`,
+which exports the lighting API itself: `DetectControlIC`, `fnGetLedCount`, `fnSetAddrLEDColor`,
+`GetLEDDeviceGenerations`, `LoadVenderDLL` → `Vendor_x64.dll`, which holds `VGA_Read_I2C` /
+`VGA_Write_I2C` and imports **`nvapi_QueryInterface` plus the undocumented
+`nvapi_Direct_GetMethod`**. (It also carries the AMD equivalents, `ADL2_Display_WriteAndReadI2C`.)
+
+So ASUS does use NVAPI i2c — through a private entry point that hands out internal driver methods,
+not through `NvAPI_I2CReadEx`. That matches what the bus scan shows: 32 port ids, DDC and non-DDC,
+driver-chosen ports, the whole 0x08–0x77 address range, both with and without a register byte —
+only 0x67 on port 1 ever acknowledges, and that is the voltage controller.
+
+Two routes remain, and they cost very differently:
+
+1. **Call ASUS's own exports.** `VGA_Extra_x64.dll` exposes `DetectControlIC`, `fnGetLedCount` and
+   `fnSetAddrLEDColor` directly. Three signatures to work out, and the four DLLs stay on disk — but
+   no ASUS service or Armoury Crate runs. `AacVga_UserApp_x64.exe` next to them is ASUS's own
+   standalone tester, which suggests the chain works without the service.
+2. **Trace the private path.** Inject a hook on `nvapi_QueryInterface` / `nvapi_Direct_GetMethod`
+   inside `AacVga_UserApp_x64.exe`, log the i2c arguments, then reimplement natively. No ASUS files
+   at the end, but this is an injector plus hook library, and `Vendor_x64.dll` imports WINTRUST and
+   CRYPT32, so it may verify what it is running under.
