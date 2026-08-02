@@ -1,3 +1,7 @@
+> **Історичний документ.** Описує першу версію на ASUS Aura SDK, який видалений з коду.
+> Актуальний опис — у [README](../../../README.md) та
+> [docs/hardware-playbook.md](../../hardware-playbook.md).
+
 # RGB Telemetry Controller Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (- [ ]) syntax for tracking.

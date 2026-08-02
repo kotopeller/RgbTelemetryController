@@ -5,8 +5,11 @@ starts in the controller's flat LED stream.
 
 .DESCRIPTION
 The controller in ARGB Gen1 mode does not report what is connected to it: it accepts a
-flat stream of colours and pushes it down the chain. This script lights exactly one LED
-at a time so the boundaries can be seen rather than guessed.
+stream of colours per channel and pushes it down that header's chain. This script lights
+exactly one LED at a time so the end of the chain can be seen rather than guessed.
+
+Pick the header with -Channel. Nothing else may drive the controller at the same time, so
+stop the tray application first.
 
 Requires the headers to be in ARGB Gen1 mode. In Gen2 the controller silently ignores
 these writes and nothing will light.
@@ -29,6 +32,9 @@ Lights the whole stream dimly, which shows how far the controller reaches at all
 param(
     [Parameter(ParameterSetName = 'Single')]
     [int]$Index = 0,
+
+    # 0 = rear fan header, 1 = water block, 2 = front fans on this build.
+    [int]$Channel = 0,
 
     [Parameter(ParameterSetName = 'Sweep', Mandatory)]
     [switch]$Sweep,
@@ -71,7 +77,7 @@ $core = [Reflection.Assembly]::LoadFrom((Join-Path $binDir 'RgbTelemetryControll
 $transportType = $app.GetType('RgbTelemetryController.App.Lighting.Usb.HidAuraUsbTransport')
 $controllerType = $app.GetType('RgbTelemetryController.App.Lighting.Aura.AuraController')
 $colorType = $core.GetType('RgbTelemetryController.Core.Color.RgbColor')
-$writeFrame = $controllerType.GetMethod('WriteFrame')
+$writeChannel = $controllerType.GetMethod('WriteChannel')
 
 $black = [Activator]::CreateInstance($colorType, @([byte]0, [byte]0, [byte]0))
 $lit = [Activator]::CreateInstance($colorType, @($R, $G, $B))
@@ -80,9 +86,10 @@ $addMethod = $listType.GetMethod('Add')
 
 function Send-Frame([object]$list) {
     # PowerShell splats a List into separate arguments, so the argument array is built by hand.
-    $callArgs = [object[]]::new(1)
-    $callArgs[0] = $list
-    $writeFrame.Invoke($script:controller, $callArgs)
+    $callArgs = [object[]]::new(2)
+    $callArgs[0] = [byte]$Channel
+    $callArgs[1] = $list
+    $writeChannel.Invoke($script:controller, $callArgs)
 }
 
 function New-Frame([int]$litIndex) {

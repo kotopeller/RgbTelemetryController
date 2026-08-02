@@ -1,3 +1,7 @@
+> **Частково застаріло.** SMBus/ENE-шлях, описаний тут, не спрацював і видалений з коду.
+> Реалізований бекенд — USB HID; див.
+> [плани/2026-08-02-aura-usb-lighting-backend.md](../plans/2026-08-02-aura-usb-lighting-backend.md).
+
 # Direct Hardware Lighting Backend — Design Specification
 
 Date: 2026-08-02

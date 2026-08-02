@@ -1,3 +1,7 @@
+> **Застаріло.** Цей документ описує шлях, від якого ми відмовилися; він лишається як
+> історія рішень. Актуальний протокол і бекенд описані в
+> [2026-08-02-aura-usb-lighting-backend.md](2026-08-02-aura-usb-lighting-backend.md).
+
 # Direct Hardware Lighting Backend Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.

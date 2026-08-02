@@ -1,3 +1,7 @@
+> **Історичний документ.** Описує першу версію на ASUS Aura SDK, який видалений з коду.
+> Актуальний опис — у [README](../../../README.md) та
+> [docs/hardware-playbook.md](../../hardware-playbook.md).
+
 # RGB Telemetry Controller — Design Specification
 
 Date: 2026-08-01
