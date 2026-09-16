@@ -6,16 +6,23 @@ namespace RgbTelemetryController.App.Lighting.Vga;
 /// <summary>
 /// The graphics card's lighting, driven through ASUS's own VGA_Extra library.
 ///
-/// The card answers neither NVIDIA's illumination API (it reports zero zones) nor the i2c
-/// addresses reachable through NvAPI_I2CReadEx, so this library is the only way in that does
-/// not require the Armoury Crate service to be running. Only the library files are needed.
+/// The card reports zero zones to NVIDIA's illumination API, and public NvAPI_I2CReadEx reaches
+/// its ENE controller at 0x67 only intermittently, so this library is the only dependable way in
+/// that does not require the Armoury Crate service to be running. Only the library files are needed.
 /// </summary>
 public sealed class VgaExtraGpuZone : IGpuLightingZone
 {
     private const string LibraryDirectory = @"ASUS\AacVGAHal";
     private const string LibraryName = "VGA_Extra_x64.dll";
+    private const string VendorLibraryName = "Vendor_x64.dll";
     private const int Card = 0;
     private const int Zone = 0;
+
+    // ENE register map, the same one the mainboard controller used over SMBus.
+    private const ushort DirectModeRegister = 0x8020;
+    private const ushort EffectRegister = 0x8021;
+    private const ushort ApplyRegister = 0x80A0;
+    private const byte StaticEffect = 1;
 
     private readonly SetAddrLedColor _setColor;
     private readonly IntPtr _colors;
@@ -87,7 +94,46 @@ public sealed class VgaExtraGpuZone : IGpuLightingZone
             return null;
         }
 
+        EnsureStaticEffect();
         return new VgaExtraGpuZone(setColor, count);
+    }
+
+    /// <summary>
+    /// The register writes that put the controller on the static effect, or none when it already
+    /// runs it. fnSetAddrLEDColor fills the effect colours, which only the static effect shows:
+    /// on any other effect the card keeps animating and the writes change nothing.
+    /// </summary>
+    public static IReadOnlyList<(ushort Register, byte Value)> StaticEffectWrites(int directMode, int effect) =>
+        directMode == 0 && effect == StaticEffect
+            ? []
+            : [(DirectModeRegister, 0), (EffectRegister, StaticEffect), (ApplyRegister, 1)];
+
+    /// <summary>
+    /// The card forgets the effect Armoury Crate once set when it is reset, and falls back to its
+    /// default rainbow. Best effort: when the registers cannot be read nothing is written.
+    /// </summary>
+    private static void EnsureStaticEffect()
+    {
+        var vendor = NativeMethods.GetModuleHandleW(VendorLibraryName);
+        var read = vendor == IntPtr.Zero ? null : Bind<VendorI2c>(vendor, "ReadI2C");
+        var write = vendor == IntPtr.Zero ? null : Bind<VendorI2c>(vendor, "WriteI2C");
+        if (read is null || write is null)
+        {
+            return;
+        }
+
+        using var bus = new EneBus(read, write);
+        var directMode = bus.ReadRegister(DirectModeRegister);
+        var effect = bus.ReadRegister(EffectRegister);
+        if (directMode < 0 || effect < 0)
+        {
+            return;
+        }
+
+        foreach (var (register, value) in StaticEffectWrites(directMode, effect))
+        {
+            bus.WriteRegister(register, value);
+        }
     }
 
     public void Write(RgbColor color)
@@ -129,8 +175,101 @@ public sealed class VgaExtraGpuZone : IGpuLightingZone
 
     private delegate byte SetAddrLedColor(int card, IntPtr colors, int count, int zone);
 
+    private delegate byte VendorI2c(IntPtr card, IntPtr transaction);
+
+    /// <summary>
+    /// ENE register access through Vendor_x64.dll's ReadI2C and WriteI2C, with the card and
+    /// transaction blocks laid out exactly as VGA_Extra builds them for an NVIDIA card.
+    /// A register is selected by writing it big-endian to port 0x00, then read from port 0x81
+    /// or written to port 0x01.
+    /// </summary>
+    private sealed class EneBus : IDisposable
+    {
+        private const byte Device = 0xCE; // 0x67, in the 8-bit form VGA_Extra passes
+        private const int CardBlockSize = 44;
+        private const int TransactionSize = 64;
+
+        private readonly VendorI2c _read;
+        private readonly VendorI2c _write;
+        private readonly IntPtr _card = Marshal.AllocHGlobal(CardBlockSize);
+        private readonly IntPtr _transaction = Marshal.AllocHGlobal(TransactionSize);
+        private readonly IntPtr _port = Marshal.AllocHGlobal(1);
+        private readonly IntPtr _data = Marshal.AllocHGlobal(2);
+
+        public EneBus(VendorI2c read, VendorI2c write)
+        {
+            _read = read;
+            _write = write;
+        }
+
+        /// <summary>The register's value, or -1 when the controller did not answer.</summary>
+        public int ReadRegister(ushort register)
+        {
+            if (!Select(register))
+            {
+                return -1;
+            }
+
+            Marshal.WriteByte(_data, 0, 0);
+            return Transfer(_read, 0x81, 1) ? Marshal.ReadByte(_data, 0) : -1;
+        }
+
+        public void WriteRegister(ushort register, byte value)
+        {
+            if (Select(register))
+            {
+                Marshal.WriteByte(_data, 0, value);
+                _ = Transfer(_write, 0x01, 1);
+            }
+        }
+
+        public void Dispose()
+        {
+            Marshal.FreeHGlobal(_card);
+            Marshal.FreeHGlobal(_transaction);
+            Marshal.FreeHGlobal(_port);
+            Marshal.FreeHGlobal(_data);
+        }
+
+        private bool Select(ushort register)
+        {
+            Marshal.WriteByte(_data, 0, (byte)(register >> 8));
+            Marshal.WriteByte(_data, 1, (byte)register);
+            return Transfer(_write, 0x00, 2);
+        }
+
+        private bool Transfer(VendorI2c operation, byte port, int length)
+        {
+            Clear(_card, CardBlockSize);
+            Marshal.WriteInt32(_card, 0x20, Card);
+
+            Clear(_transaction, TransactionSize);
+            Marshal.WriteByte(_port, 0, port);
+            Marshal.WriteInt32(_transaction, 0x00, 0x10040);
+            Marshal.WriteInt32(_transaction, 0x04, 1);
+            Marshal.WriteByte(_transaction, 0x14, Device);
+            Marshal.WriteInt32(_transaction, 0x18, 1);
+            Marshal.WriteInt32(_transaction, 0x1C, length);
+            Marshal.WriteInt32(_transaction, 0x20, 100);
+            Marshal.WriteIntPtr(_transaction, 0x28, _port);
+            Marshal.WriteIntPtr(_transaction, 0x30, _data);
+            return operation(_card, _transaction) != 0;
+        }
+
+        private static void Clear(IntPtr block, int size)
+        {
+            for (var offset = 0; offset < size; offset++)
+            {
+                Marshal.WriteByte(block, offset, 0);
+            }
+        }
+    }
+
     private static class NativeMethods
     {
+        [DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern IntPtr GetModuleHandleW(string name);
+
         [DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)]
         public static extern bool SetDllDirectory(string? path);
 
