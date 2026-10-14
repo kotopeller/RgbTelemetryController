@@ -115,8 +115,11 @@ public sealed class DirectLightingBackend : ILightingBackend
     public ValueTask ReleaseAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        _controller = null;
-        return ValueTask.CompletedTask;
+
+        // The next acquire starts from nothing: a fresh handle, direct mode taken again and the
+        // card put back on its static effect. After sleep the controllers have lost that state
+        // while the old handle still accepts writes, so keeping it would paint into the void.
+        return DisposeAsync();
     }
 
     public ValueTask DisposeAsync()

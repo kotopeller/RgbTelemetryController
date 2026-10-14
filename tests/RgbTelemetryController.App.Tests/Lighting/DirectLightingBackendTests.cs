@@ -51,6 +51,36 @@ public sealed class DirectLightingBackendTests
     }
 
     [Fact]
+    public async Task Acquiring_after_a_release_starts_over_on_a_fresh_handle_and_card()
+    {
+        var transports = new List<FakeAuraUsbTransport>();
+        var cards = new List<FakeGpuLightingZone>();
+        var backend = new DirectLightingBackend(
+            () =>
+            {
+                var transport = new FakeAuraUsbTransport();
+                transports.Add(transport);
+                return transport;
+            },
+            () =>
+            {
+                var card = new FakeGpuLightingZone();
+                cards.Add(card);
+                return card;
+            });
+        await backend.AcquireAsync(CancellationToken.None);
+
+        await backend.ReleaseAsync(CancellationToken.None);
+        await backend.AcquireAsync(CancellationToken.None);
+
+        Assert.Equal(2, transports.Count);
+        Assert.True(transports[0].Disposed);
+        Assert.Contains(transports[1].Written, report => report[1] == 0x35 && report[5] == AuraReports.DirectMode);
+        Assert.Equal(2, cards.Count);
+        Assert.True(cards[0].Disposed);
+    }
+
+    [Fact]
     public async Task Each_zone_colour_goes_to_the_channel_it_is_mapped_to()
     {
         var transport = new FakeAuraUsbTransport();

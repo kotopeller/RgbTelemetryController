@@ -259,6 +259,26 @@ public sealed class ControllerLoop
 
     public ValueTask ShutdownAsync() => ReleaseForShutdownAsync();
 
+    /// <summary>
+    /// Drops the lighting session so the next iteration takes it again from scratch. For after
+    /// sleep, when the hardware has reset itself behind a handle that still accepts writes.
+    /// </summary>
+    public async ValueTask ResetLightingAsync(CancellationToken cancellationToken)
+    {
+        await _iterationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_lightingAcquired)
+            {
+                await ReleaseLightingAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            _iterationGate.Release();
+        }
+    }
+
     public async ValueTask RunIterationAsync(DateTimeOffset timestamp, CancellationToken cancellationToken)
     {
         await _iterationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -360,6 +380,7 @@ public sealed class ControllerLoop
             catch (Exception exception)
             {
                 LogError("lighting-blackout", exception);
+                await ReleaseLightingAsync(CancellationToken.None).ConfigureAwait(false);
             }
 
             return;
@@ -383,6 +404,7 @@ public sealed class ControllerLoop
         catch (Exception exception)
         {
             LogError("lighting-apply", exception);
+            await ReleaseLightingAsync(CancellationToken.None).ConfigureAwait(false);
         }
     }
 

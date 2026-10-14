@@ -1,4 +1,5 @@
 ﻿using System.Diagnostics;
+using Microsoft.Win32;
 using RgbTelemetryController.App.Runtime;
 using RgbTelemetryController.Core.Lighting;
 
@@ -44,6 +45,8 @@ public sealed class ExplorerLogFileLauncher : ILogFileLauncher
 
 public sealed class TrayApplicationContext : ApplicationContext, IAppTrayLifetime, ITrayNotificationSink
 {
+    private static readonly TimeSpan ResumeSettleDelay = TimeSpan.FromSeconds(5);
+
     private readonly TrayCommandModel _commands;
     private readonly ControllerLoop _controller;
     private readonly IRuntimeNotifier _notifier;
@@ -319,6 +322,7 @@ public sealed class TrayApplicationContext : ApplicationContext, IAppTrayLifetim
             if (_stopTask is null)
             {
                 Application.Idle -= OnApplicationIdle;
+                SystemEvents.PowerModeChanged -= OnPowerModeChanged;
                 _lifetime.Cancel();
                 DisposeTraySurface();
                 _stopTask = CompleteStopAsync(_loopTask);
@@ -347,7 +351,31 @@ public sealed class TrayApplicationContext : ApplicationContext, IAppTrayLifetim
     {
         if (_loopTask is null)
         {
+            SystemEvents.PowerModeChanged += OnPowerModeChanged;
             _loopTask = _controller.RunAsync(_lifetime.Token);
+        }
+    }
+
+    // The USB controller and the card reset themselves in sleep and wake up on their defaults,
+    // behind handles that still accept writes. Start over once the devices have settled.
+    private async void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
+    {
+        if (e.Mode != PowerModes.Resume)
+        {
+            return;
+        }
+
+        try
+        {
+            await Task.Delay(ResumeSettleDelay, _lifetime.Token);
+            await _controller.ResetLightingAsync(_lifetime.Token);
+        }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
+        {
+        }
+        catch (Exception exception)
+        {
+            ReportError("resume-reset", exception);
         }
     }
 
