@@ -52,7 +52,7 @@ public sealed class VgaExtraGpuZone : IGpuLightingZone
         ArgumentNullException.ThrowIfNull(baseDirectory);
         ArgumentNullException.ThrowIfNull(programFiles);
 
-        yield return Path.Combine(baseDirectory, "AacVGAHal", LibraryName);
+        yield return Path.Combine(baseDirectory, "runtime", "AacVGAHal", LibraryName);
         yield return Path.Combine(baseDirectory, LibraryName);
         yield return Path.Combine(programFiles, LibraryDirectory, LibraryName);
     }

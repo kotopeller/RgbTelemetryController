@@ -226,4 +226,15 @@ $principal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interact
 $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
 $task = New-ScheduledTask -Action $action -Trigger $trigger -Principal $principal -Settings $settings
 Register-ScheduledTask -TaskName $taskName -InputObject $task -Force | Out-Null
+
+# A shortcut straight to the exe would start it without administrator rights and the CPU
+# temperature would read "--"; running the task starts it elevated, without a UAC prompt.
+$shortcutPath = Join-Path -Path ([Environment]::GetFolderPath('Programs')) -ChildPath 'RGB Telemetry Controller.lnk'
+$shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcutPath)
+$shortcut.TargetPath = Join-Path -Path $env:SystemRoot -ChildPath 'System32\schtasks.exe'
+$shortcut.Arguments = "/run /tn $taskName"
+$shortcut.IconLocation = $installedExe
+$shortcut.WindowStyle = 7
+$shortcut.Save()
+
 Start-ScheduledTask -TaskName $taskName

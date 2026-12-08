@@ -11,7 +11,7 @@ public sealed class VgaExtraGpuZoneTests
 
         Assert.Equal(
             [
-                @"C:\app\AacVGAHal\VGA_Extra_x64.dll",
+                @"C:\app\runtime\AacVGAHal\VGA_Extra_x64.dll",
                 @"C:\app\VGA_Extra_x64.dll",
                 @"C:\Program Files\ASUS\AacVGAHal\VGA_Extra_x64.dll"
             ],

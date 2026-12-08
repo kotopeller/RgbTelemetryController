@@ -15,8 +15,16 @@
   <ItemGroup>
     <!-- ASUS's VGA library is loaded by path at run time, so it has to travel with the
          application: Armoury Crate is not installed and takes its own copy with it. -->
-    <Content Include="..\AacVGAHal\*_x64.dll" Link="AacVGAHal\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\AacVGAHal\*_x64.dll" Link="runtime\AacVGAHal\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
+
+  <!-- LibreHardwareMonitor's Mono.Posix helpers only serve Linux; on Windows they are 1.5 MB of
+       loose native files beside the exe. -->
+  <Target Name="DropMonoPosixHelpers" AfterTargets="ComputeResolvedFilesToPublishList">
+    <ItemGroup>
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="'%(Filename)' == 'MonoPosixHelper' Or '%(Filename)' == 'libMonoPosixHelper'" />
+    </ItemGroup>
+  </Target>
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>

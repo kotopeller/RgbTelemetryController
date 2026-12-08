@@ -24,7 +24,7 @@
 - служба `LightingService` (AURA Service) має бути зупинена — вона жене власні кадри в той самий
   контролер і перебиває нашу підсвітку;
 - для зони відеокарти — бібліотеки ASUS `VGA_Extra_x64.dll` і `Vendor_x64.dll`. Застосунок шукає
-  їх спершу поруч із собою (`AacVGAHal\` у своїй теці, потім власна тека), і лише потім у
+  їх спершу поруч із собою (`runtime\AacVGAHal\` у своїй теці, потім власна тека), і лише потім у
   `C:\Program Files\ASUS\AacVGAHal`.
   Карта не віддає підсвітку ні через ілюмінаційне API NVIDIA, ні через доступний нам i2c,
   Карта не віддає підсвітку ні через ілюмінаційне API NVIDIA, ні через доступний нам i2c, тож це
@@ -47,7 +47,7 @@ dotnet publish src\RgbTelemetryController.App\RgbTelemetryController.App.csproj 
   -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -o artifacts\publish
 ```
 
-Publish має містити `artifacts\publish\RgbTelemetryController.App.exe`. Це single-file збірка без вбудованого рантайму (~21 МБ, з них ~16 МБ бібліотеки ASUS в `AacVGAHal\`): на цільовому ПК має бути встановлений .NET 10 Desktop Runtime.
+Publish має містити `artifacts\publish\RgbTelemetryController.App.exe`. Це single-file збірка без вбудованого рантайму (~21 МБ, з них ~16 МБ бібліотеки ASUS в `runtime\AacVGAHal\`): на цільовому ПК має бути встановлений .NET 10 Desktop Runtime.
 
 ## Встановлення
 
@@ -57,7 +57,7 @@ Publish має містити `artifacts\publish\RgbTelemetryController.App.exe`
 .\scripts\install.ps1 -PublishDirectory .\artifacts\publish
 ```
 
-Скрипт копіює тільки файли цього застосунку до `%LOCALAPPDATA%\Programs\RgbTelemetryController`, створює Scheduled Task `RgbTelemetryController` для поточного інтерактивного користувача з найвищими доступними правами та запускає її. Він не змінює iCUE, AURA, Armoury Crate, HWiNFO або драйвери NVIDIA.
+Скрипт копіює тільки файли цього застосунку до `%LOCALAPPDATA%\Programs\RgbTelemetryController`, створює Scheduled Task `RgbTelemetryController` для поточного інтерактивного користувача з найвищими доступними правами та запускає її. Також додає в меню Пуск ярлик `RGB Telemetry Controller`, який запускає це завдання (тобто з правами адміністратора, без UAC-запиту). Він не змінює iCUE, AURA, Armoury Crate, HWiNFO або драйвери NVIDIA.
 
 ## Перше налаштування каналів
 

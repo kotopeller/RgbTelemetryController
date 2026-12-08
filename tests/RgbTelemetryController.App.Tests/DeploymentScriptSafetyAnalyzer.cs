@@ -151,6 +151,7 @@ internal static class DeploymentScriptSafetyAnalyzer
     [
         new("installDir", 1, RequiresOwnershipAudit: true),
         new("settingsDir", 1, RequiresOwnershipAudit: false),
+        new("shortcutPath", 1, RequiresOwnershipAudit: false, TrustedRoot: "startMenuDirectory"),
     ];
 
     public static IReadOnlyList<string> FindUnsafeDeploymentSequences(string script, DeploymentScriptKind kind)
@@ -454,7 +455,7 @@ internal static class DeploymentScriptSafetyAnalyzer
         var hasExactSwitches = HasSingleParameter(command, "Recurse") && HasSingleParameter(command, "Force");
         var hasSequence = TryGetStatementSequence(command, out var statements, out var statementIndex) &&
             statementIndex >= (rule.RequiresOwnershipAudit ? 2 : 1) &&
-            IsExactAudit(statements[statementIndex - 1], "Assert-NoReparseTree", path) &&
+            IsExactAudit(statements[statementIndex - 1], "Assert-NoReparseTree", path, rule.TrustedRoot) &&
             (!rule.RequiresOwnershipAudit || IsExactAudit(statements[statementIndex - 2], "Assert-OwnedInstall", path));
 
         if (!hasExactSwitches || !hasSequence)
@@ -512,7 +513,11 @@ internal static class DeploymentScriptSafetyAnalyzer
         return true;
     }
 
-    private static bool IsExactAudit(StatementAst statement, string commandName, string path)
+    private static bool IsExactAudit(
+        StatementAst statement,
+        string commandName,
+        string path,
+        string trustedRootVariable = TrustedRootVariable)
     {
         if (!TryGetSingleCommand(statement, out var command) ||
             !CommandEquals(command.GetCommandName(), commandName) ||
@@ -523,7 +528,7 @@ internal static class DeploymentScriptSafetyAnalyzer
             return false;
         }
 
-        return VariableEquals(actualPath, path) && VariableEquals(trustedRoot, TrustedRootVariable);
+        return VariableEquals(actualPath, path) && VariableEquals(trustedRoot, trustedRootVariable);
     }
 
     private static bool IsExactBooleanAssignment(StatementAst statement, string variable, bool value)
@@ -706,7 +711,11 @@ internal static class DeploymentScriptSafetyAnalyzer
 
     private sealed record CreationRule(string Path, int ExpectedCount) : IOccurrenceRule;
 
-    private sealed record RemovalRule(string Path, int ExpectedCount, bool RequiresOwnershipAudit) : IOccurrenceRule;
+    private sealed record RemovalRule(
+        string Path,
+        int ExpectedCount,
+        bool RequiresOwnershipAudit,
+        string TrustedRoot = TrustedRootVariable) : IOccurrenceRule;
 
     private sealed record CommandParameterRule(string Name, bool RequiresArgument);
 }

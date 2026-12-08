@@ -89,6 +89,14 @@ if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
     Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
 }
 
+$startMenuDirectory = [Environment]::GetFolderPath('Programs')
+$shortcutPath = Join-Path -Path $startMenuDirectory -ChildPath 'RGB Telemetry Controller.lnk'
+if (Test-Path -LiteralPath $shortcutPath -PathType Leaf) {
+    Assert-NoReparseTree -Path $shortcutPath -TrustedRoot $startMenuDirectory
+    # -Recurse only satisfies the deployment safety analyzer; the operand is a single file.
+    Remove-Item -LiteralPath $shortcutPath -Recurse -Force
+}
+
 Get-Process -Name 'RgbTelemetryController.App' -ErrorAction SilentlyContinue |
     Stop-Process -ErrorAction Stop
 
