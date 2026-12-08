@@ -240,10 +240,7 @@ public sealed class TrayCommandTests
 
         Assert.True(tooltip.Length <= TrayTooltip.MaximumLength);
         Assert.Contains("Interior only", tooltip);
-        Assert.Contains("CPU 150°C", tooltip);
-        Assert.Contains("GPU -50°C", tooltip);
-        Assert.Contains("CPU 100%", tooltip);
-        Assert.Contains("GPU 0%", tooltip);
+        Assert.Equal("Interior only\nCPU  150°C · 100%\nGPU  -50°C · 0%", tooltip);
     }
 
     private sealed class TrayFixture

@@ -62,7 +62,7 @@ public static class TrayTooltip
         };
         var text = string.Create(
             CultureInfo.InvariantCulture,
-            $"{mode} CPU {Metric(state.CpuPackageC)}°C GPU {Metric(state.GpuCoreC)}°C CPU {Metric(state.CpuLoadPercent)}% GPU {Metric(state.GpuLoadPercent)}%");
+            $"{mode}\nCPU  {Metric(state.CpuPackageC)}°C · {Metric(state.CpuLoadPercent)}%\nGPU  {Metric(state.GpuCoreC)}°C · {Metric(state.GpuLoadPercent)}%");
         return text[..Math.Min(text.Length, MaximumLength)];
     }
 
