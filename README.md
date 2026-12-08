@@ -44,10 +44,10 @@ dotnet restore RgbTelemetryController.sln
 dotnet build RgbTelemetryController.sln -c Release --no-restore
 dotnet test RgbTelemetryController.sln -c Release --no-build --logger "console;verbosity=normal"
 dotnet publish src\RgbTelemetryController.App\RgbTelemetryController.App.csproj `
-  -c Release -r win-x64 --self-contained true -o artifacts\publish
+  -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -o artifacts\publish
 ```
 
-Publish має містити `artifacts\publish\RgbTelemetryController.App.exe`. Це self-contained збірка: на цільовому ПК не потрібен окремо встановлений .NET runtime.
+Publish має містити `artifacts\publish\RgbTelemetryController.App.exe`. Це single-file збірка без вбудованого рантайму (~21 МБ, з них ~16 МБ бібліотеки ASUS в `AacVGAHal\`): на цільовому ПК має бути встановлений .NET 10 Desktop Runtime.
 
 ## Встановлення
 
